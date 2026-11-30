@@ -1,0 +1,3 @@
+# The macOS runner needs Unix line endings, whatever Windows prefers.
+* text=auto eol=lf
+*.png binary
