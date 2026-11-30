@@ -86,6 +86,11 @@ jobs:
             echo "SIM_RUNTIME=$RUNTIME"
           } >> "$GITHUB_ENV"
 
+          # Booting takes minutes, so start it now and let it run while the
+          # app compiles. The tunnel program is fetched in the background too.
+          (xcrun simctl boot "$UDID" > /dev/null 2>&1 || true) &
+          (command -v cloudflared > /dev/null || brew install cloudflared > /dev/null 2>&1 || true) &
+
       - name: Compile
         run: |
           PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
@@ -103,9 +108,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Boot simulator
+      - name: Wait for simulator
         run: |
-          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl boot "$SIM_UDID" > /dev/null 2>&1 || true
           xcrun simctl bootstatus "$SIM_UDID" -b
 
       - name: Install and launch
@@ -118,12 +123,63 @@ jobs:
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           xcrun simctl install "$SIM_UDID" "$APP"
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
+          echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 
       # WebDriverAgent is the open-source tool that can show the simulator's
       # screen and send it touches, which simctl alone cannot do.
       - name: Start remote control
+        env:
+          # A fixed release, checked against its published checksum.
+          WDA_VERSION: v16.15.3
+          WDA_SHA256_ARM64: 02f22b68338bd9c63b30626bb0c639f9e7d6fb260d3b9e30e72c3eb2dd710e1e
+          WDA_SHA256_X86_64: 3afe526c18fdd3100228af60d8149edfcbb41feb1fd8f8a7e81738aabe54a50c
         run: |
-          git clone --quiet --depth 1 https://github.com/appium/WebDriverAgent.git "$RUNNER_TEMP/wda"
+          wait_for_wda() {
+            for attempt in $(seq 1 "$1"); do
+              if curl -fsS http://127.0.0.1:8100/status > /dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+          ready() {
+            echo "WebDriverAgent is running ($1)"
+            # Starting WebDriverAgent can cover the app, so bring it back.
+            xcrun simctl launch "$SIM_UDID" "$APP_BUNDLE_ID" > /dev/null 2>&1 || true
+            exit 0
+          }
+
+          # First try the ready-built copy the WebDriverAgent project
+          # publishes: it starts in seconds instead of compiling for minutes.
+          ARCH=$(uname -m)
+          case "$ARCH" in
+            arm64) SUM="$WDA_SHA256_ARM64" ;;
+            x86_64) SUM="$WDA_SHA256_X86_64" ;;
+            *) SUM="" ;;
+          esac
+          if [ -n "$SUM" ]; then
+            cd "$RUNNER_TEMP"
+            ZIP_URL="https://github.com/appium/WebDriverAgent/releases/download/$WDA_VERSION/WebDriverAgentRunner-Build-Sim-$ARCH.zip"
+            if curl -fsSL -o wda.zip "$ZIP_URL" \
+              && echo "$SUM  wda.zip" | shasum -a 256 -c - > /dev/null \
+              && unzip -q -o wda.zip -d wda-ready; then
+              RUNNER_APP=$(find wda-ready -maxdepth 3 -name "*-Runner.app" | head -n 1)
+              if [ -n "$RUNNER_APP" ]; then
+                RUNNER_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$RUNNER_APP/Info.plist")
+                if xcrun simctl install "$SIM_UDID" "$RUNNER_APP" \
+                  && xcrun simctl launch "$SIM_UDID" "$RUNNER_ID" > "$RUNNER_TEMP/wda.log" 2>&1 \
+                  && wait_for_wda 30; then
+                  ready "ready-built $WDA_VERSION"
+                fi
+                xcrun simctl terminate "$SIM_UDID" "$RUNNER_ID" > /dev/null 2>&1 || true
+              fi
+            fi
+            echo "The ready-built WebDriverAgent did not start; building it from source instead."
+          fi
+
+          git clone --quiet --depth 1 --branch "$WDA_VERSION" \
+            https://github.com/appium/WebDriverAgent.git "$RUNNER_TEMP/wda"
           cd "$RUNNER_TEMP/wda"
           xcodebuild build-for-testing \
             -project WebDriverAgent.xcodeproj \
@@ -140,13 +196,9 @@ jobs:
             -destination "id=$SIM_UDID" \
             -derivedDataPath "$RUNNER_TEMP/wda-build" \
             > "$RUNNER_TEMP/wda.log" 2>&1 &
-          for attempt in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:8100/status > /dev/null 2>&1; then
-              echo "WebDriverAgent is running"
-              exit 0
-            fi
-            sleep 2
-          done
+          if wait_for_wda 90; then
+            ready "built from source"
+          fi
           tail -n 40 "$RUNNER_TEMP/wda.log"
           echo "error: WebDriverAgent did not start"
           exit 1
