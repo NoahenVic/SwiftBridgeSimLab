@@ -86,9 +86,9 @@ jobs:
             echo "SIM_RUNTIME=$RUNTIME"
           } >> "$GITHUB_ENV"
 
-          # Booting takes minutes, so start it now and let it run while the
-          # app compiles. The tunnel program is fetched in the background too.
-          (xcrun simctl boot "$UDID" > /dev/null 2>&1 || true) &
+          # Fetch the tunnel program in the background while the app compiles.
+          # (Booting the simulator at the same time was tried and made the
+          # compile several times slower, so the boot waits its turn.)
           (command -v cloudflared > /dev/null || brew install cloudflared > /dev/null 2>&1 || true) &
 
       - name: Compile
@@ -108,7 +108,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Wait for simulator
+      - name: Boot simulator
         run: |
           xcrun simctl boot "$SIM_UDID" > /dev/null 2>&1 || true
           xcrun simctl bootstatus "$SIM_UDID" -b
@@ -143,10 +143,12 @@ jobs:
             done
             return 1
           }
+          # The app may now be hidden behind WebDriverAgent. The agent asks
+          # WebDriverAgent itself to bring it forward: launching it from here
+          # would push WebDriverAgent into the background, where iOS slows it
+          # to a crawl.
           ready() {
             echo "WebDriverAgent is running ($1)"
-            # Starting WebDriverAgent can cover the app, so bring it back.
-            xcrun simctl launch "$SIM_UDID" "$APP_BUNDLE_ID" > /dev/null 2>&1 || true
             exit 0
           }
 
