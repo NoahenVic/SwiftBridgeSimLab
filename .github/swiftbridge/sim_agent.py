@@ -13,7 +13,9 @@ import base64
 import hmac
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -161,7 +163,7 @@ last_seen = time.time()
 
 def read_mjpeg():
     """Reads WebDriverAgent's video stream until it ends."""
-    with urllib.request.urlopen(MJPEG, timeout=15) as stream:
+    with urllib.request.urlopen(MJPEG, timeout=6) as stream:
         while True:
             length = None
             while True:
@@ -179,20 +181,44 @@ def read_mjpeg():
             FRAMES.put(data)
 
 
+def snapshot():
+    """One picture of the screen: a small JPEG if macOS can convert it, or
+    else the full-size PNG that WebDriverAgent hands back."""
+    picture = base64.b64decode(wda("GET", "/screenshot")["value"])
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "screen.png")
+            target = os.path.join(folder, "screen.jpg")
+            with open(source, "wb") as file:
+                file.write(picture)
+            subprocess.run(
+                ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "50",
+                 "-Z", "1311", source, "--out", target],
+                check=True,
+                capture_output=True,
+                timeout=10,
+            )
+            with open(target, "rb") as file:
+                return file.read(), "image/jpeg"
+    except Exception:
+        return picture, "image/png"
+
+
 def watch_screen():
     while True:
         try:
             read_mjpeg()
         except Exception as error:
             log(f"video stream stopped: {error}")
-        # Without the stream, fall back to single screenshots so the viewer
-        # still shows something, and keep trying to reconnect.
-        try:
-            picture = base64.b64decode(wda("GET", "/screenshot")["value"])
-            FRAMES.put(picture, "image/png")
-        except Exception as error:
-            log(f"screenshot failed: {error}")
-        time.sleep(1)
+        # Without the stream, show screenshots as fast as they come, so the
+        # viewer stays usable, and try the stream again after a while.
+        retry_stream_at = time.time() + 30
+        while time.time() < retry_stream_at:
+            try:
+                FRAMES.put(*snapshot())
+            except Exception as error:
+                log(f"screenshot failed: {error}")
+                time.sleep(1)
 
 
 def watch_idle():
