@@ -30,8 +30,6 @@ TOKEN = os.environ.get("SESSION_TOKEN", "")
 # Creating this file tells the workflow to end the session.
 STOP_FILE = os.environ.get("STOP_FILE", "/tmp/swiftbridge-stop")
 SESSION_ENDS = float(os.environ.get("SESSION_ENDS", "0"))
-# The app being tested, which the session opens on.
-APP_BUNDLE_ID = os.environ.get("APP_BUNDLE_ID", "")
 
 # With nobody connected for this long, the session ends to save runner time.
 IDLE_SECONDS = 180
@@ -92,10 +90,10 @@ class Device:
         self.height = 0
 
     def start(self):
-        # Naming the app makes WebDriverAgent bring it to the front itself,
-        # which keeps WebDriverAgent running at full speed behind it.
-        wanted = {"bundleId": APP_BUNDLE_ID} if APP_BUNDLE_ID else {}
-        reply = wda("POST", "/session", {"capabilities": {"alwaysMatch": wanted}}, timeout=60)
+        # The session is deliberately not tied to the app. When it is,
+        # WebDriverAgent waits for the app to go quiet before every touch,
+        # which was measured at 15 to 20 seconds a tap.
+        reply = wda("POST", "/session", {"capabilities": {"alwaysMatch": {}}}, timeout=60)
         value = reply.get("value") or {}
         self.session = value.get("sessionId") or reply.get("sessionId")
         if not self.session:
@@ -112,6 +110,9 @@ class Device:
                         "mjpegServerFramerate": 15,
                         "mjpegScalingFactor": 50,
                         "mjpegServerScreenshotQuality": 45,
+                        # Touches should land at once, not after a pause.
+                        "waitForIdleTimeout": 0,
+                        "animationCoolOffTimeout": 0,
                     }
                 },
             )
