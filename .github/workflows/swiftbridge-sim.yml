@@ -209,29 +209,55 @@ jobs:
           esac
           if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
           if [ "$MINUTES" -gt 30 ]; then MINUTES=30; fi
+
+          command -v cloudflared >/dev/null || brew install cloudflared
+
+          # Cloudflare sometimes refuses a new tunnel because too many were
+          # asked for from this network. That passes, so try a few times.
+          URL=""
+          for try in 1 2 3 4 5; do
+            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 \
+              > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+            TUNNEL=$!
+            for attempt in $(seq 1 30); do
+              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
+              if [ -n "$URL" ] || ! kill -0 "$TUNNEL" 2> /dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if [ -n "$URL" ]; then
+              break
+            fi
+            kill "$TUNNEL" 2> /dev/null || true
+            echo "The tunnel did not open (attempt $try of 5)"
+            tail -n 2 "$RUNNER_TEMP/tunnel.log" || true
+            if [ "$try" -lt 5 ]; then
+              sleep $(( try * 15 ))
+            fi
+          done
+          if [ -z "$URL" ]; then
+            echo "error: Cloudflare did not open a tunnel after 5 attempts"
+            exit 1
+          fi
+
+          # The clock starts once the tunnel is up, so waiting for it does not
+          # eat into the session.
           export SESSION_ENDS=$(( $(date +%s) + MINUTES * 60 ))
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
           echo "SESSION_ENDS=$SESSION_ENDS" >> "$GITHUB_ENV"
           echo "STOP_FILE=$STOP_FILE" >> "$GITHUB_ENV"
 
-          command -v cloudflared >/dev/null || brew install cloudflared
-
           nohup python3 .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
-          nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 \
-            > "$RUNNER_TEMP/tunnel.log" 2>&1 &
-
-          URL=""
-          for attempt in $(seq 1 60); do
-            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
-            if [ -n "$URL" ] && grep -q "agent listening" "$RUNNER_TEMP/agent.log"; then
+          for attempt in $(seq 1 90); do
+            if grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
               break
             fi
             sleep 1
           done
-          if [ -z "$URL" ] || ! grep -q "agent listening" "$RUNNER_TEMP/agent.log"; then
+          if ! grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
             echo "--- agent"; cat "$RUNNER_TEMP/agent.log" || true
-            echo "--- tunnel"; tail -n 30 "$RUNNER_TEMP/tunnel.log" || true
-            echo "error: the session could not be opened"
+            echo "error: the agent beside the simulator did not start"
             exit 1
           fi
 
