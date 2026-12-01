@@ -93,10 +93,17 @@ jobs:
           XCODE=$(xcodebuild -version | tr -s ' \n' '-' | sed 's/-$//')
           echo "toolchain=$XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
 
-          # Fetch the tunnel program in the background while the app compiles.
+          # Fetch the tunnel program and the video encoder in the background
+          # while the app compiles. They go one after the other, because
+          # Homebrew refuses to run twice at once. The session opens without
+          # waiting for ffmpeg; video starts once it has arrived.
           # (Booting the simulator at the same time was tried and made the
           # compile several times slower, so the boot waits its turn.)
-          (command -v cloudflared > /dev/null || brew install cloudflared > /dev/null 2>&1 || true) &
+          (
+            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+            command -v cloudflared > /dev/null || brew install cloudflared || true
+            command -v ffmpeg > /dev/null || brew install ffmpeg || true
+          ) > "$RUNNER_TEMP/brew.log" 2>&1 &
 
       - name: Compile
         run: |
@@ -286,4 +293,5 @@ jobs:
         if: always()
         run: |
           echo "--- agent"; cat "$RUNNER_TEMP/agent.log" 2>/dev/null || true
+          echo "--- tools"; tail -n 5 "$RUNNER_TEMP/brew.log" 2>/dev/null || true
           echo "--- tunnel"; tail -n 20 "$RUNNER_TEMP/tunnel.log" 2>/dev/null | sed -E 's#https://[a-z0-9-]*\.trycloudflare\.com#https://<hidden>.trycloudflare.com#g' || true

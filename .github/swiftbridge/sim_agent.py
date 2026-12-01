@@ -6,13 +6,23 @@ CLI a small HTTP API for seeing the simulator's screen and sending it touches,
 and refuses every request that does not carry the session's secret token.
 
 The screen and the touches come from WebDriverAgent, which must already be
-running on its default ports. Only the Python standard library is used.
+running on its default ports. The screen is offered in two ways: single
+pictures that a viewer asks for one at a time, and, once ffmpeg is available,
+an H.264 video stream pushed over a WebSocket. Only public tools are used, so
+none of this depends on the insides of Xcode.
+
+Apart from ffmpeg, only the Python standard library is needed.
 """
 
 import base64
+import hashlib
 import hmac
 import json
 import os
+import queue
+import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +46,19 @@ IDLE_SECONDS = 180
 MAX_BODY = 4096
 MAX_TEXT = 200
 MAX_COORDINATE = 10000
+
+# Pictures per second asked of WebDriverAgent, and so of the video.
+FRAME_RATE = 30
+# A key frame this often lets a viewer that joins or falls behind catch up.
+KEY_FRAME_EVERY = FRAME_RATE * 2
+# Video frames a viewer may fall behind before it is cut off to reconnect.
+VIEWER_BACKLOG = 240
+
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# The start of a unit inside an H.264 stream, with the byte that says its kind.
+UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
+# The unit ffmpeg is told to put at the start of every frame.
+FRAME_START = b"\x00\x00\x01\x09"
 
 
 def log(message):
@@ -69,6 +92,20 @@ class Frames:
             self.data, self.kind = data, kind
             self.number += 1
             self.changed.notify_all()
+        if kind == "image/jpeg":
+            # The same pictures feed the video. If the encoder is behind,
+            # the oldest waiting picture makes way for this one.
+            try:
+                TO_ENCODE.put_nowait(data)
+            except queue.Full:
+                try:
+                    TO_ENCODE.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    TO_ENCODE.put_nowait(data)
+                except queue.Full:
+                    pass
 
     def after(self, number, wait):
         """Returns (number, kind, data) once a frame newer than `number` exists."""
@@ -78,6 +115,70 @@ class Frames:
             if self.number <= number:
                 return None
             return self.number, self.kind, self.data
+
+
+class Viewer:
+    """One connection that is watching the video."""
+
+    def __init__(self):
+        self.waiting = queue.Queue(maxsize=VIEWER_BACKLOG)
+        self.dropped = False
+
+
+class Video:
+    """The H.264 stream, and who is watching it.
+
+    H.264 frames build on the frames before them, back to the last key frame.
+    So the frames since that key frame are kept, and a viewer that joins is
+    first sent those, which lets it start decoding straight away.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.group = []
+        self.codec = None
+        self.viewers = set()
+        self.began = time.time()
+
+    def publish(self, frame):
+        """Takes one encoded frame and passes it to every viewer."""
+        key = False
+        for unit in UNIT_START.finditer(frame):
+            kind = unit.group(1)[0] & 0x1F
+            if kind == 7:
+                # The stream's settings: profile, constraints and level. The
+                # browser's decoder is configured with exactly these.
+                at = unit.end()
+                self.codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
+            elif kind == 5:
+                key = True
+
+        microseconds = int((time.time() - self.began) * 1_000_000)
+        message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
+        with self.lock:
+            if key:
+                self.group = []
+            elif not self.group:
+                return  # Nothing can be decoded before the first key frame.
+            self.group.append(message)
+            for viewer in list(self.viewers):
+                try:
+                    viewer.waiting.put_nowait(message)
+                except queue.Full:
+                    viewer.dropped = True
+                    self.viewers.discard(viewer)
+
+    def join(self):
+        viewer = Viewer()
+        with self.lock:
+            for message in self.group:
+                viewer.waiting.put_nowait(message)
+            self.viewers.add(viewer)
+        return viewer
+
+    def leave(self, viewer):
+        with self.lock:
+            self.viewers.discard(viewer)
 
 
 class Device:
@@ -107,7 +208,7 @@ class Device:
                 "/appium/settings",
                 {
                     "settings": {
-                        "mjpegServerFramerate": 15,
+                        "mjpegServerFramerate": FRAME_RATE,
                         "mjpegScalingFactor": 50,
                         "mjpegServerScreenshotQuality": 45,
                         # Touches should land at once, not after a pause.
@@ -157,7 +258,10 @@ class Device:
         self.post("/wda/pressButton", {"name": "home"})
 
 
+# Pictures waiting to be encoded. Kept short so the video never lags behind.
+TO_ENCODE = queue.Queue(maxsize=3)
 FRAMES = Frames()
+VIDEO = Video()
 DEVICE = Device()
 last_seen = time.time()
 
@@ -222,6 +326,82 @@ def watch_screen():
                 time.sleep(1)
 
 
+def split_frames(stream):
+    """Cuts a piece of H.264 stream into whole frames.
+
+    Returns the complete frames and what is left over. A frame is known to be
+    complete only once the start of the next one has arrived.
+    """
+    starts = []
+    at = stream.find(FRAME_START)
+    while at != -1:
+        # A start may be written with one more zero in front of it.
+        starts.append(at - 1 if at > 0 and stream[at - 1] == 0 else at)
+        at = stream.find(FRAME_START, at + len(FRAME_START))
+    if not starts:
+        return [], stream
+    frames = [stream[a:b] for a, b in zip(starts, starts[1:])]
+    return frames, stream[starts[-1]:]
+
+
+def feed_encoder(encoder):
+    """Hands waiting pictures to ffmpeg until it goes away."""
+    while encoder.poll() is None:
+        try:
+            picture = TO_ENCODE.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            encoder.stdin.write(picture)
+            encoder.stdin.flush()
+        except OSError:
+            return
+
+
+def encode_video():
+    """Turns the pictures into H.264 with ffmpeg, restarting it if it stops."""
+    announced = False
+    while shutil.which("ffmpeg") is None:
+        if not announced:
+            log("waiting for ffmpeg; single pictures are served meanwhile")
+            announced = True
+        time.sleep(3)
+    log("ffmpeg found, starting the video")
+
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        # Start at once instead of studying the input first.
+        "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer",
+        "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", str(FRAME_RATE), "-i", "pipe:0",
+        "-an",
+        # H.264 needs even sizes; one picture in gives one frame out.
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p",
+        "-fps_mode", "passthrough",
+        # Tuned for delay, not file size: no frames held back to look ahead.
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-g", str(KEY_FRAME_EVERY), "-bf", "0",
+        "-crf", "27", "-maxrate", "2500k", "-bufsize", "1250k",
+        # Mark where every frame starts, and repeat the settings on key frames.
+        "-x264-params", "aud=1:repeat-headers=1",
+        "-flush_packets", "1", "-f", "h264", "pipe:1",
+    ]
+    while True:
+        encoder = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+        )
+        threading.Thread(target=feed_encoder, args=(encoder,), daemon=True).start()
+        stream = b""
+        while True:
+            piece = encoder.stdout.read(65536)
+            if not piece:
+                break
+            frames, stream = split_frames(stream + piece)
+            for frame in frames:
+                VIDEO.publish(frame)
+        log(f"ffmpeg stopped with code {encoder.wait()}, starting it again")
+        time.sleep(2)
+
+
 def watch_idle():
     while True:
         time.sleep(5)
@@ -241,6 +421,19 @@ def coordinate(value):
     if not 0 <= number <= MAX_COORDINATE:
         raise ValueError("coordinate out of range")
     return number
+
+
+def websocket_frame(kind, payload):
+    """One WebSocket message from the server: 1 text, 2 binary, 9 ping."""
+    head = bytes([0x80 | kind])
+    size = len(payload)
+    if size < 126:
+        head += bytes([size])
+    elif size < 65536:
+        head += bytes([126]) + struct.pack(">H", size)
+    else:
+        head += bytes([127]) + struct.pack(">Q", size)
+    return head + payload
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -286,6 +479,7 @@ class Handler(BaseHTTPRequestHandler):
                     "device": os.environ.get("SIM_NAME", ""),
                     "runtime": os.environ.get("SIM_RUNTIME", ""),
                     "seconds_left": max(0, int(SESSION_ENDS - time.time())),
+                    "video": VIDEO.codec is not None,
                 },
             )
         elif url.path == "/frame":
@@ -298,8 +492,52 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(204)
             number, kind, data = frame
             self.reply(200, data, kind, {"X-Frame": str(number)})
+        elif url.path == "/video":
+            self.stream_video()
         else:
             self.reply(404, {"error": "not found"})
+
+    def stream_video(self):
+        """Upgrades to a WebSocket and pushes video frames down it.
+
+        The first message is text and names the codec. Every message after it
+        is one frame: a byte that is 1 for a key frame, eight bytes of time in
+        microseconds, then the H.264 data.
+        """
+        global last_seen
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+            return self.reply(400, {"error": "expected a websocket"})
+        if VIDEO.codec is None:
+            return self.reply(503, {"error": "video is not ready yet"})
+
+        accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest())
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept.decode())
+        self.end_headers()
+        self.close_connection = True
+
+        viewer = VIDEO.join()
+        named = None
+        try:
+            while not viewer.dropped and not os.path.exists(STOP_FILE):
+                if VIDEO.codec != named:
+                    named = VIDEO.codec
+                    announcement = json.dumps({"codec": named}).encode()
+                    self.wfile.write(websocket_frame(1, announcement))
+                try:
+                    message = viewer.waiting.get(timeout=5)
+                except queue.Empty:
+                    self.wfile.write(websocket_frame(9, b""))
+                    continue
+                self.wfile.write(websocket_frame(2, message))
+                last_seen = time.time()
+        except OSError:
+            pass  # The viewer went away.
+        finally:
+            VIDEO.leave(viewer)
 
     def do_POST(self):
         if not self.allowed():
@@ -364,6 +602,7 @@ def main():
     log(f"simulator screen is {DEVICE.width}x{DEVICE.height} points")
 
     threading.Thread(target=watch_screen, daemon=True).start()
+    threading.Thread(target=encode_video, daemon=True).start()
     threading.Thread(target=watch_idle, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.
