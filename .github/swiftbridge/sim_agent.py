@@ -47,8 +47,11 @@ MAX_BODY = 4096
 MAX_TEXT = 200
 MAX_COORDINATE = 10000
 
-# Pictures per second asked of WebDriverAgent, and so of the video.
+# The video's frame rate, as told to the encoder.
 FRAME_RATE = 30
+# How WebDriverAgent captures the screen to begin with: the frames a second
+# it aims for, each picture's size as a percentage, and its JPEG quality.
+CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
 # A key frame this often lets a viewer that joins or falls behind catch up.
 KEY_FRAME_EVERY = FRAME_RATE * 2
 # Video frames a viewer may fall behind before it is cut off to reconnect.
@@ -92,6 +95,7 @@ class Frames:
             self.data, self.kind = data, kind
             self.number += 1
             self.changed.notify_all()
+        PICTURES.tick()
         if kind == "image/jpeg":
             # The same pictures feed the video. If the encoder is behind,
             # the oldest waiting picture makes way for this one.
@@ -115,6 +119,29 @@ class Frames:
             if self.number <= number:
                 return None
             return self.number, self.kind, self.data
+
+
+class Rate:
+    """Counts how often something happens per second, over the last few seconds."""
+
+    WINDOW = 4.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.times = []
+
+    def tick(self):
+        now = time.time()
+        with self.lock:
+            self.times.append(now)
+            while self.times and self.times[0] < now - self.WINDOW:
+                self.times.pop(0)
+
+    def per_second(self):
+        now = time.time()
+        with self.lock:
+            recent = [t for t in self.times if t >= now - self.WINDOW]
+        return round(len(recent) / self.WINDOW, 1)
 
 
 class Viewer:
@@ -153,6 +180,7 @@ class Video:
             elif kind == 5:
                 key = True
 
+        ENCODED.tick()
         microseconds = int((time.time() - self.began) * 1_000_000)
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
         with self.lock:
@@ -189,6 +217,7 @@ class Device:
         self.session = None
         self.width = 0
         self.height = 0
+        self.capture = dict(CAPTURE)
 
     def start(self):
         # The session is deliberately not tied to the app. When it is,
@@ -203,22 +232,36 @@ class Device:
         size = wda("GET", f"/session/{self.session}/window/size")["value"]
         self.width, self.height = size["width"], size["height"]
         try:
-            # A smaller, lighter stream travels better through the tunnel.
+            self.tune(self.capture)
+            # Touches should land at once, not after a pause.
             self.post(
                 "/appium/settings",
-                {
-                    "settings": {
-                        "mjpegServerFramerate": FRAME_RATE,
-                        "mjpegScalingFactor": 50,
-                        "mjpegServerScreenshotQuality": 45,
-                        # Touches should land at once, not after a pause.
-                        "waitForIdleTimeout": 0,
-                        "animationCoolOffTimeout": 0,
-                    }
-                },
+                {"settings": {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}},
             )
         except Exception as error:  # The defaults still work.
-            log(f"could not tune the video stream: {error}")
+            log(f"could not tune WebDriverAgent: {error}")
+
+    def tune(self, capture):
+        """Sets how WebDriverAgent captures the screen: the frames a second it
+        aims for, the size of each picture as a percentage, and its JPEG
+        quality."""
+        self.post(
+            "/appium/settings",
+            {
+                "settings": {
+                    "mjpegServerFramerate": capture["rate"],
+                    "mjpegScalingFactor": capture["scale"],
+                    "mjpegServerScreenshotQuality": capture["quality"],
+                }
+            },
+        )
+        self.capture = dict(capture)
+
+    def video_size(self):
+        """The size of the video: half the screen's pixels, rounded to even
+        numbers as H.264 needs. It stays the same whatever size the pictures
+        from WebDriverAgent are, so the capture can be retuned mid-stream."""
+        return int(self.width * 1.5) // 2 * 2, int(self.height * 1.5) // 2 * 2
 
     def post(self, path, body):
         with self.lock:
@@ -260,6 +303,10 @@ class Device:
 
 # Pictures waiting to be encoded. Kept short so the video never lags behind.
 TO_ENCODE = queue.Queue(maxsize=3)
+# How many pictures arrive from WebDriverAgent each second, and how many
+# video frames leave the encoder. Comparing them shows where a limit lies.
+PICTURES = Rate()
+ENCODED = Rate()
 FRAMES = Frames()
 VIDEO = Video()
 DEVICE = Device()
@@ -368,14 +415,15 @@ def encode_video():
         time.sleep(3)
     log("ffmpeg found, starting the video")
 
+    width, height = DEVICE.video_size()
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error",
         # Start at once instead of studying the input first.
         "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer",
         "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", str(FRAME_RATE), "-i", "pipe:0",
         "-an",
-        # H.264 needs even sizes; one picture in gives one frame out.
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p",
+        # A fixed size, whatever comes in; one picture in gives one frame out.
+        "-vf", f"scale={width}:{height}:flags=fast_bilinear", "-pix_fmt", "yuv420p",
         "-fps_mode", "passthrough",
         # Tuned for delay, not file size: no frames held back to look ahead.
         "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
@@ -480,6 +528,9 @@ class Handler(BaseHTTPRequestHandler):
                     "runtime": os.environ.get("SIM_RUNTIME", ""),
                     "seconds_left": max(0, int(SESSION_ENDS - time.time())),
                     "video": VIDEO.codec is not None,
+                    "pictures_per_second": PICTURES.per_second(),
+                    "video_frames_per_second": ENCODED.per_second(),
+                    "capture": DEVICE.capture,
                 },
             )
         elif url.path == "/frame":
@@ -576,6 +627,16 @@ class Handler(BaseHTTPRequestHandler):
             DEVICE.type(text)
         elif path == "/home":
             DEVICE.home()
+        elif path == "/tune":
+            capture = {
+                "rate": int(body.get("rate", DEVICE.capture["rate"])),
+                "scale": int(body.get("scale", DEVICE.capture["scale"])),
+                "quality": int(body.get("quality", DEVICE.capture["quality"])),
+            }
+            if not (1 <= capture["rate"] <= 60 and 25 <= capture["scale"] <= 100
+                    and 5 <= capture["quality"] <= 90):
+                raise ValueError("rate 1-60, scale 25-100, quality 5-90")
+            DEVICE.tune(capture)
         elif path == "/stop":
             end_session()
         else:
