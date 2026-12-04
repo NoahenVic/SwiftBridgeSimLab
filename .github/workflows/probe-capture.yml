@@ -1,0 +1,103 @@
+# A lab experiment, not part of SwiftBridge: can one window be recorded with
+# ScreenCaptureKit on a GitHub runner, at the display's own size and after
+# the display has been made larger?
+name: Probe capture
+
+run-name: "Probe capture [${{ inputs.note }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        required: false
+        default: manual
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record one window
+        run: |
+          set +e
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          swiftc -swift-version 5 -O -o "$RUNNER_TEMP/simscreen" probe/simscreen/main.swift &
+          command -v ffmpeg > /dev/null || brew install ffmpeg > /dev/null 2>&1
+          wait
+          H="$RUNNER_TEMP/simscreen"
+          export WINDOW_OWNER=Safari
+          mkdir -p out
+
+          # A page that never stops moving, so there is always a new frame.
+          printf '%s\n' '<body style="margin:0;background:#136"><div style="width:200px;height:200px;margin:120px;background:#fc3;animation:s 1s linear infinite"></div><h1 id="t" style="color:#fff;font:60px monospace;margin:40px"></h1><style>@keyframes s{to{transform:rotate(360deg)}}</style><script>setInterval(()=>t.textContent=(performance.now()/1000).toFixed(2),16)</script></body>' > "$RUNNER_TEMP/spin.html"
+          open -a Safari "$RUNNER_TEMP/spin.html"
+          sleep 10
+          "$H" window
+
+          crash() {
+            REPORT=$(ls -t "$HOME/Library/Logs/DiagnosticReports/"*.ips 2> /dev/null | head -n 1)
+            [ -z "$REPORT" ] && return
+            echo "--- crash report $REPORT"
+            python3 - "$REPORT" <<'EOF'
+          import json, sys
+          text = open(sys.argv[1]).read()
+          body = json.loads(text.split("\n", 1)[1])
+          print("exception:", body.get("exception"))
+          print("termination:", body.get("termination"))
+          print("asi:", body.get("asi"))
+          images = body.get("usedImages", [])
+          for thread in body.get("threads", []):
+              if thread.get("triggered"):
+                  print("queue:", thread.get("queue"))
+                  for frame in thread.get("frames", [])[:28]:
+                      image = images[frame["imageIndex"]].get("name", "?") if frame.get("imageIndex", -1) < len(images) else "?"
+                      print("  ", image, frame.get("symbol", "?"))
+          EOF
+            rm -f "$REPORT"
+          }
+
+          measure() {
+            read -r WID X Y W HH <<< "$("$H" window)"
+            W=$(( W / 2 * 2 )); HH=$(( HH / 2 * 2 ))
+            echo "=== $1: window $WID at $X,$Y, ${W}x${HH}"
+            "$H" count "$WID" "$W" "$HH" 60 2> "out/$1-count.log" &
+            sleep 6
+            pkill -f "simscreen count"
+            sleep 1
+            cat "out/$1-count.log"
+            crash
+            ( "$H" capture "$WID" "$W" "$HH" 60 2> "out/$1-capture.log" \
+                | ffmpeg -hide_banner -loglevel error -f rawvideo -pix_fmt nv12 -s "${W}x${HH}" \
+                    -framerate 60 -i pipe:0 -c:v libx264 -preset ultrafast -tune zerolatency -crf 25 \
+                    -fps_mode passthrough -y out/clip.mp4 ) &
+            sleep 7
+            pkill -f "simscreen capture"
+            sleep 2
+            tail -n 4 "out/$1-capture.log"
+            echo "encoded: $(ffprobe -v error -count_frames -select_streams v:0 \
+              -show_entries stream=nb_read_frames,width,height -of csv=p=0 out/clip.mp4)"
+            ffmpeg -hide_banner -loglevel error -i out/clip.mp4 -vf "select=eq(n\,60),scale=640:-2" \
+              -frames:v 1 -y "out/$1-window.png"
+            rm -f out/clip.mp4
+            screencapture -x "out/$1-screencapture.png"
+          }
+
+          measure start
+          "$H" display 1600 1200
+          sleep 4
+          measure larger
+          exit 0
+
+      - name: Keep results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-capture
+          path: out
+          retention-days: 1
+          if-no-files-found: ignore

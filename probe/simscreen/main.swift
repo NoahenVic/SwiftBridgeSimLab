@@ -29,12 +29,14 @@ func fail(_ message: String) -> Never {
 
 // MARK: - Windows
 
+let owner = ProcessInfo.processInfo.environment["WINDOW_OWNER"] ?? "Simulator"
+
 func simulatorWindows() -> [[String: Any]] {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     let all = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
     var found: [[String: Any]] = []
     for window in all {
-        guard (window[kCGWindowOwnerName as String] as? String) == "Simulator" else { continue }
+        guard (window[kCGWindowOwnerName as String] as? String) == owner else { continue }
         var bounds = CGRect.zero
         if let raw = window[kCGWindowBounds as String] {
             bounds = CGRect(dictionaryRepresentation: raw as! CFDictionary) ?? .zero
@@ -83,7 +85,7 @@ func info() {
 
 func simulatorProcess() -> pid_t? {
     let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-    for window in all where (window[kCGWindowOwnerName as String] as? String) == "Simulator" {
+    for window in all where (window[kCGWindowOwnerName as String] as? String) == owner {
         if let pid = window[kCGWindowOwnerPID as String] as? Int { return pid_t(pid) }
     }
     return nil
@@ -94,7 +96,10 @@ func setDisplay(width: Int, height: Int) -> Bool {
     guard let modes = CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode],
           let mode = modes.first(where: { $0.width == width && $0.height == height })
     else { return false }
-    return CGDisplaySetDisplayMode(display, mode, nil) == .success
+    var change: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&change) == .success else { return false }
+    CGConfigureDisplayWithDisplayMode(change, display, mode, nil)
+    return CGCompleteDisplayConfiguration(change, .forSession) == .success
 }
 
 /// Moves the Simulator's main window, and resizes it when a size is given.
@@ -281,6 +286,7 @@ func capture(window wanted: Int, width: Int, height: Int, rate: Int, discard: Bo
     _ = NSApplication.shared
     _ = CGMainDisplayID()
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+      DispatchQueue.main.async {
         guard let content = content else {
             fail("screen capture is not available: \(error?.localizedDescription ?? "unknown")")
         }
@@ -327,6 +333,7 @@ func capture(window wanted: Int, width: Int, height: Int, rate: Int, discard: Bo
         }
         ticker.resume()
         keep = [stream, sink, ticker]
+      }
     }
 }
 
