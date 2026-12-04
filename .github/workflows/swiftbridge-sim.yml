@@ -46,7 +46,7 @@ jobs:
       SCHEME: ${{ inputs.scheme }}
       DEVICE: ${{ inputs.device }}
       MINUTES: ${{ inputs.minutes }}
-      # The WebDriverAgent release used for the screen and touches.
+      # The WebDriverAgent release used when the Simulator's window cannot be.
       WDA_VERSION: v16.15.3
     steps:
       - name: Check out source
@@ -93,17 +93,50 @@ jobs:
           XCODE=$(xcodebuild -version | tr -s ' \n' '-' | sed 's/-$//')
           echo "toolchain=$XCODE-$(echo "$RUNTIME" | tr ' ' '-')" >> "$GITHUB_OUTPUT"
 
-          # Fetch the tunnel program and the video encoder in the background
-          # while the app compiles. They go one after the other, because
-          # Homebrew refuses to run twice at once. The session opens without
-          # waiting for ffmpeg; video starts once it has arrived.
+          # Everything the session needs besides the app is made ready in the
+          # background while the app compiles, so none of it is waited for.
           # (Booting the simulator at the same time was tried and made the
           # compile several times slower, so the boot waits its turn.)
+
+          # The helper that drives the Simulator's window.
+          (
+            swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift || true
+            touch "$RUNNER_TEMP/helper.done"
+          ) > "$RUNNER_TEMP/helper.log" 2>&1 &
+
+          # The tunnel, then the video encoder. They go one after the other,
+          # because Homebrew refuses to run twice at once. The tunnel leads
+          # to a port that nothing listens on until the session opens.
           (
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
             command -v cloudflared > /dev/null || brew install cloudflared || true
+            # Cloudflare sometimes refuses a new tunnel because too many were
+            # asked for from this network. That passes, so try a few times.
+            for try in 1 2 3 4 5; do
+              nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 \
+                > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+              TUNNEL=$!
+              URL=""
+              for attempt in $(seq 1 30); do
+                URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
+                if [ -n "$URL" ] || ! kill -0 "$TUNNEL" 2> /dev/null; then
+                  break
+                fi
+                sleep 1
+              done
+              if [ -n "$URL" ]; then
+                echo "$URL" > "$RUNNER_TEMP/tunnel.url"
+                break
+              fi
+              kill "$TUNNEL" 2> /dev/null || true
+              echo "The tunnel did not open (attempt $try of 5)"
+              if [ "$try" -lt 5 ]; then
+                sleep $(( try * 15 ))
+              fi
+            done
+            [ -f "$RUNNER_TEMP/tunnel.url" ] || touch "$RUNNER_TEMP/tunnel.failed"
             command -v ffmpeg > /dev/null || brew install ffmpeg || true
-          ) > "$RUNNER_TEMP/brew.log" 2>&1 &
+          ) > "$RUNNER_TEMP/tools.log" 2>&1 &
 
       - name: Compile
         run: |
@@ -139,17 +172,72 @@ jobs:
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 
+      # The fast way to see and touch the simulator is its own window on the
+      # Mac's screen: the screen is recorded, and clicks and keys are sent to
+      # the window. macOS has to allow that, which GitHub's runners do. Where
+      # it does not, WebDriverAgent is used instead, in the steps after this.
+      - name: Open the Simulator window
+        id: screen
+        run: |
+          ROUTE=webdriver
+          HELPER="$RUNNER_TEMP/sim_screen"
+          for attempt in $(seq 1 180); do
+            [ -f "$RUNNER_TEMP/helper.done" ] && break
+            sleep 1
+          done
+          if [ -x "$HELPER" ] && "$HELPER" check; then
+            # The runner's display starts out too small to show a phone.
+            "$HELPER" display 1600 1200 || echo "The display keeps its own size"
+            # The Dock would sit over the bottom of the window.
+            defaults write com.apple.dock autohide -bool true || true
+            killall Dock > /dev/null 2>&1 || true
+            open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID" || true
+            for attempt in $(seq 1 90); do
+              if "$HELPER" window > /dev/null 2>&1; then
+                ROUTE=window
+                break
+              fi
+              sleep 1
+            done
+          else
+            tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
+          fi
+
+          if [ "$ROUTE" = window ]; then
+            sleep 2
+            # Command-2 shows the device point for point, which is sharpest.
+            # A device too large for the display is fitted to it instead,
+            # with Command-4.
+            echo "key 19 cmd" | "$HELPER" serve > /dev/null || true
+            sleep 2
+            read -r _ X Y WIDTH HEIGHT ACROSS DOWN <<< "$("$HELPER" window || true)"
+            if [ -n "$DOWN" ]; then
+              if [ $(( X + WIDTH )) -gt "$ACROSS" ] || [ $(( Y + HEIGHT )) -gt "$DOWN" ] || [ "$X" -lt 0 ]; then
+                echo "key 21 cmd" | "$HELPER" serve > /dev/null || true
+                sleep 2
+              fi
+            fi
+            echo "Using the Simulator's own window: $("$HELPER" window || true)"
+          else
+            echo "The Simulator's window cannot be used here; using WebDriverAgent"
+          fi
+          echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
+          echo "SCREEN_ROUTE=$ROUTE" >> "$GITHUB_ENV"
+          echo "SCREEN_HELPER=$HELPER" >> "$GITHUB_ENV"
+
       # WebDriverAgent is the open-source tool that can show the simulator's
-      # screen and send it touches, which simctl alone cannot do. Compiling it
-      # takes minutes, so the compiled result is kept between sessions.
+      # screen and send it touches without the window. Compiling it takes
+      # minutes, so the compiled result is kept between sessions.
       - name: Restore remote control
         id: wda
+        if: steps.screen.outputs.route == 'webdriver'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/wda-products
           key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
 
       - name: Start remote control
+        if: steps.screen.outputs.route == 'webdriver'
         run: |
           PRODUCTS="$RUNNER_TEMP/wda-products"
           RUN_FILE=$(find "$PRODUCTS" -maxdepth 1 -name "*.xctestrun" 2> /dev/null | head -n 1)
@@ -184,7 +272,7 @@ jobs:
             -xctestrun "$RUN_FILE" \
             -destination "id=$SIM_UDID" \
             > "$RUNNER_TEMP/wda.log" 2>&1 &
-          for attempt in $(seq 1 90); do
+          for attempt in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:8100/status > /dev/null 2>&1; then
               echo "WebDriverAgent is running"
               exit 0
@@ -196,7 +284,7 @@ jobs:
           exit 1
 
       - name: Save remote control
-        if: steps.wda.outputs.cache-hit != 'true'
+        if: steps.screen.outputs.route == 'webdriver' && steps.wda.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/wda-products
@@ -217,39 +305,23 @@ jobs:
           if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
           if [ "$MINUTES" -gt 30 ]; then MINUTES=30; fi
 
-          command -v cloudflared >/dev/null || brew install cloudflared
-
-          # Cloudflare sometimes refuses a new tunnel because too many were
-          # asked for from this network. That passes, so try a few times.
-          URL=""
-          for try in 1 2 3 4 5; do
-            nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 \
-              > "$RUNNER_TEMP/tunnel.log" 2>&1 &
-            TUNNEL=$!
-            for attempt in $(seq 1 30); do
-              URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
-              if [ -n "$URL" ] || ! kill -0 "$TUNNEL" 2> /dev/null; then
-                break
-              fi
-              sleep 1
-            done
-            if [ -n "$URL" ]; then
+          # The tunnel was started in the background a while ago.
+          for attempt in $(seq 1 300); do
+            if [ -f "$RUNNER_TEMP/tunnel.url" ] || [ -f "$RUNNER_TEMP/tunnel.failed" ]; then
               break
             fi
-            kill "$TUNNEL" 2> /dev/null || true
-            echo "The tunnel did not open (attempt $try of 5)"
-            tail -n 2 "$RUNNER_TEMP/tunnel.log" || true
-            if [ "$try" -lt 5 ]; then
-              sleep $(( try * 15 ))
-            fi
+            sleep 1
           done
+          URL=$(cat "$RUNNER_TEMP/tunnel.url" 2> /dev/null || true)
           if [ -z "$URL" ]; then
-            echo "error: Cloudflare did not open a tunnel after 5 attempts"
+            grep "did not open" "$RUNNER_TEMP/tools.log" || true
+            tail -n 2 "$RUNNER_TEMP/tunnel.log" 2> /dev/null || true
+            echo "error: Cloudflare did not open a tunnel"
             exit 1
           fi
 
-          # The clock starts once the tunnel is up, so waiting for it does not
-          # eat into the session.
+          # The clock starts now, so the wait so far does not eat into the
+          # session.
           export SESSION_ENDS=$(( $(date +%s) + MINUTES * 60 ))
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
           echo "SESSION_ENDS=$SESSION_ENDS" >> "$GITHUB_ENV"
@@ -293,5 +365,6 @@ jobs:
         if: always()
         run: |
           echo "--- agent"; cat "$RUNNER_TEMP/agent.log" 2>/dev/null || true
-          echo "--- tools"; tail -n 5 "$RUNNER_TEMP/brew.log" 2>/dev/null || true
+          echo "--- helper"; tail -n 5 "$RUNNER_TEMP/helper.log" 2>/dev/null || true
+          echo "--- tools"; tail -n 5 "$RUNNER_TEMP/tools.log" 2>/dev/null || true
           echo "--- tunnel"; tail -n 20 "$RUNNER_TEMP/tunnel.log" 2>/dev/null | sed -E 's#https://[a-z0-9-]*\.trycloudflare\.com#https://<hidden>.trycloudflare.com#g' || true
