@@ -13,48 +13,6 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
-    preBuildScripts:
-      - name: Diagnose the display
-        basedOnDependencyAnalysis: false
-        script: |
-          /usr/bin/python3 - <<'EOF'
-          import os, shutil, subprocess, time
-          ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-          def record(name, extra, seconds=3):
-              command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "avfoundation",
-                         "-framerate", "60", "-capture_cursor", "0", "-pixel_format", "nv12",
-                         *extra, "-i", "Capture screen 0:none", "-t", str(seconds),
-                         "-vf", "crop=456:972:572:61", "-fps_mode", "passthrough", "-f", "framemd5", "-"]
-              try:
-                  out = subprocess.run(command, capture_output=True, text=True, timeout=40)
-              except Exception as error:
-                  print(f"error: {name} failed {error}", flush=True)
-                  return
-              rows = [line.split(",") for line in out.stdout.splitlines() if line and not line.startswith("#")]
-              marks = [row[-1].strip() for row in rows]
-              changes = [index for index in range(1, len(marks)) if marks[index] != marks[index - 1]]
-              print(f"error: {name} frames {len(marks)} changed {len(changes)} at {changes[:24]} {out.stderr.strip()[-80:]}", flush=True)
-          record("F1-plain", [])
-          record("F2-rate30", ["-framerate", "30"])
-          helper = os.path.join(os.environ.get("RUNNER_TEMP", "/Users/runner/work/_temp"), "sim_screen")
-          mover = None
-          if os.path.exists(helper):
-              mover = subprocess.Popen([helper, "serve"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
-              import threading
-              def wiggle():
-                  for step in range(400):
-                      try:
-                          mover.stdin.write(f"move {900 + step % 40} {1100 + step % 7}\n"); mover.stdin.flush()
-                      except Exception:
-                          return
-                      time.sleep(0.02)
-              threading.Thread(target=wiggle, daemon=True).start()
-          record("F3-mouse-moving" if mover else "F3-no-helper", [])
-          if mover:
-              mover.kill()
-          record("F4-with-cursor", ["-capture_cursor", "1"])
-          EOF
-          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab
