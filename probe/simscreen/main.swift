@@ -4,9 +4,13 @@
 //   simscreen window                        "id x y width height" of the device window
 //   simscreen capture ID WIDTH HEIGHT FPS   raw NV12 frames on standard output
 //   simscreen count ID WIDTH HEIGHT FPS     the same, but only counts the frames
+//   simscreen display WIDTH HEIGHT          switch the Mac's display to that size
+//   simscreen place X Y [WIDTH HEIGHT]      move, and optionally resize, the device window
+//   simscreen front                         bring the Simulator to the front
 //   simscreen do "click 100 200" ...        one or more input commands
 //   simscreen serve                         input commands, one per line, on standard input
 
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import CoreMedia
@@ -77,6 +81,43 @@ func info() {
     print(String(data: data, encoding: .utf8)!)
 }
 
+func simulatorProcess() -> pid_t? {
+    let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    for window in all where (window[kCGWindowOwnerName as String] as? String) == "Simulator" {
+        if let pid = window[kCGWindowOwnerPID as String] as? Int { return pid_t(pid) }
+    }
+    return nil
+}
+
+func setDisplay(width: Int, height: Int) -> Bool {
+    let display = CGMainDisplayID()
+    guard let modes = CGDisplayCopyAllDisplayModes(display, nil) as? [CGDisplayMode],
+          let mode = modes.first(where: { $0.width == width && $0.height == height })
+    else { return false }
+    return CGDisplaySetDisplayMode(display, mode, nil) == .success
+}
+
+/// Moves the Simulator's main window, and resizes it when a size is given.
+func place(x: Double, y: Double, size: CGSize?) -> Bool {
+    guard let pid = simulatorProcess() else { return false }
+    let app = AXUIElementCreateApplication(pid)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement], let window = windows.first
+    else { return false }
+    note("the Simulator has \(windows.count) accessibility window(s)")
+    var moved = true
+    var point = CGPoint(x: x, y: y)
+    if let position = AXValueCreate(.cgPoint, &point) {
+        moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success
+    }
+    if var wanted = size, let value = AXValueCreate(.cgSize, &wanted) {
+        let result = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+        note("resize result: \(result.rawValue)")
+    }
+    return moved
+}
+
 // MARK: - Input
 
 let source = CGEventSource(stateID: .hidSystemState)
@@ -133,6 +174,7 @@ func perform(_ line: String) -> Bool {
             mouse(.leftMouseUp, point)
         } else {
             mouse(.mouseMoved, point)
+            usleep(40_000)
             mouse(.leftMouseDown, point)
             usleep(70_000)
             mouse(.leftMouseUp, point)
@@ -234,6 +276,10 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
 var keep: [Any] = []
 
 func capture(window wanted: Int, width: Int, height: Int, rate: Int, discard: Bool) {
+    // A command-line program has no connection to the window server until
+    // it asks for one, and screen capture needs it.
+    _ = NSApplication.shared
+    _ = CGMainDisplayID()
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
         guard let content = content else {
             fail("screen capture is not available: \(error?.localizedDescription ?? "unknown")")
@@ -250,6 +296,7 @@ func capture(window wanted: Int, width: Int, height: Int, rate: Int, discard: Bo
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.showsCursor = false
         configuration.scalesToFit = true
+        configuration.backgroundColor = CGColor(red: 0.02, green: 0.03, blue: 0.05, alpha: 1)
         configuration.queueDepth = 5
 
         let sink = Sink(width: width, height: height, discard: discard)
@@ -311,7 +358,23 @@ case "capture", "count":
           width > 0, height > 0, width % 2 == 0, height % 2 == 0, rate > 0
     else { fail("usage: simscreen capture ID WIDTH HEIGHT FPS (even sizes)") }
     capture(window: id, width: width, height: height, rate: rate, discard: command == "count")
-    dispatchMain()
+    RunLoop.main.run()
+case "display":
+    guard arguments.count == 4, let width = Int(arguments[2]), let height = Int(arguments[3]) else {
+        fail("usage: simscreen display WIDTH HEIGHT")
+    }
+    if !setDisplay(width: width, height: height) { fail("the display has no \(width)x\(height) mode") }
+    print("display is now \(CGDisplayPixelsWide(CGMainDisplayID()))x\(CGDisplayPixelsHigh(CGMainDisplayID()))")
+case "place":
+    let numbers = arguments.dropFirst(2).compactMap(Double.init)
+    guard numbers.count == 2 || numbers.count == 4 else { fail("usage: simscreen place X Y [WIDTH HEIGHT]") }
+    let size = numbers.count == 4 ? CGSize(width: numbers[2], height: numbers[3]) : nil
+    if !place(x: numbers[0], y: numbers[1], size: size) { fail("could not move the Simulator's window") }
+case "front":
+    guard let pid = simulatorProcess(), let app = NSRunningApplication(processIdentifier: pid) else {
+        fail("the Simulator is not running")
+    }
+    app.activate(options: [.activateAllWindows])
 default:
-    fail("usage: simscreen info | window | capture | count | do | serve")
+    fail("usage: simscreen info | window | capture | count | display | place | front | do | serve")
 }
