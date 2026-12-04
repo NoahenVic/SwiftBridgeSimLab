@@ -13,6 +13,21 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
+    preBuildScripts:
+      - name: Diagnose the display
+        basedOnDependencyAnalysis: false
+        script: |
+          one() { tr -s ' \t' ' ' | tr '\n' ';' | cut -c1-270; }
+          echo "error: D1 $(pmset -g 2>&1 | grep -E 'displaysleep|powermode| sleep |lowpowermode' | one)"
+          echo "error: D2 idle=$(ioreg -c IOHIDSystem 2>&1 | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}')s"
+          echo "error: D3 $(pmset -g assertions 2>&1 | grep -iE 'PreventUserIdleDisplaySleep|UserIsActive|PreventUserIdleSystemSleep' | head -5 | one)"
+          echo "error: D4 $(system_profiler SPDisplaysDataType 2>&1 | grep -iE 'resolution|hz|asleep|online|mirror' | one)"
+          echo "error: D5 $(pmset -g powerstate IODisplayWrangler 2>&1 | tail -n 3 | one)"
+          echo "error: D6 $(uptime | sed 's/.*load/load/') $(ps -Ao pcpu,comm -r | sed -n '2,7p' | awk '{n=split($2,a,"/"); printf "%s=%s ", a[n], $1}')"
+          echo "error: D7 $(pmset -g log 2>/dev/null | grep -iE 'Display is turned|Sleep  |Wake  ' | tail -n 3 | one)"
+          nohup caffeinate -u -t 20 > /dev/null 2>&1 &
+          echo "error: D8 told macOS a user is active at $(date +%H:%M:%S)"
+          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab
