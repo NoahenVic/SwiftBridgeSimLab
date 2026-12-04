@@ -84,6 +84,9 @@ CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
 VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
 # Video frames a viewer may fall behind before it is cut off to reconnect.
 VIEWER_BACKLOG = 240
+# The shortest a press may last. A press and release in the same instant,
+# as a script or a very quick click makes, goes unnoticed by iOS.
+SHORTEST_PRESS = 0.05
 # With the encoder silent for this long, what it has sent is a whole frame.
 QUIET = 0.02
 
@@ -304,8 +307,16 @@ def publish_stream(pipe):
             VIDEO.publish(frame)
 
 
-def encoder_command(source, key_every, bitrate):
-    """The ffmpeg command that turns `source` into an H.264 stream."""
+def encoder_command(source, key_every, bitrate=None):
+    """The ffmpeg command that turns `source` into an H.264 stream.
+
+    `bitrate` caps the stream, in kilobits a second. It may only be given for
+    a source with a steady frame rate. A screen recording stamps each frame
+    with the time it was taken, and from those the encoder works out an
+    absurd frame rate; with a cap it then allows each frame next to nothing
+    and every picture comes out flat grey.
+    """
+    cap = ["-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate // 2}k"] if bitrate else []
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
         *source,
@@ -315,7 +326,7 @@ def encoder_command(source, key_every, bitrate):
         # Tuned for delay, not file size: no frames held back to look ahead.
         "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
         "-g", str(key_every), "-bf", "0",
-        "-crf", "25", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate // 2}k",
+        "-crf", "25", *cap,
         # Mark where every frame starts, and repeat the settings on key frames.
         "-x264-params", "aud=1:repeat-headers=1",
         "-flush_packets", "1", "-f", "h264", "pipe:1",
@@ -367,6 +378,7 @@ class Window:
         self.height = 0
         self.capture = {"rate": WINDOW_RATE}
         self.input = None
+        self.pressed_at = 0.0
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -419,7 +431,7 @@ class Window:
             "-vf", f"crop={width}:{height}:{left}:{top}",
         ]
         encoder = subprocess.Popen(
-            encoder_command(source, WINDOW_RATE * 2, 4000),
+            encoder_command(source, WINDOW_RATE * 2),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         VIDEO.restart()
@@ -498,6 +510,12 @@ class Window:
 
     def mouse(self, verb, x, y):
         """Sends the mouse to a place given as fractions of the picture."""
+        if verb == "down":
+            self.pressed_at = time.time()
+        elif verb == "up":
+            held = time.time() - self.pressed_at
+            if held < SHORTEST_PRESS:
+                time.sleep(SHORTEST_PRESS - held)
         across = self.left + x * (self.width - 1)
         down = self.top + y * (self.height - 1)
         self.send(f"{verb} {across:.1f} {down:.1f}")

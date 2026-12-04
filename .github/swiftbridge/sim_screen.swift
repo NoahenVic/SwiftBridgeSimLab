@@ -132,20 +132,41 @@ let shiftedKeys: [Character: CGKeyCode] = [
     "?": 44, ">": 47, "~": 50,
 ]
 
+/// Presses or releases the Shift key itself. Marking a key press as shifted
+/// is not enough: the Simulator goes by which keys are held down.
+func holdShift(_ down: Bool) {
+    let shift: CGKeyCode = 56
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: shift, keyDown: down) else { return }
+    event.flags = down ? .maskShift : []
+    event.post(tap: .cghidEventTap)
+    usleep(8_000)
+}
+
 /// Types what it can and returns how many characters had no key.
 func typeText(_ text: String) -> Int {
     var skipped = 0
+    var shifted = false
     for character in text {
-        if let code = plainKeys[character] {
-            key(code, [])
-        } else if let code = shiftedKeys[character] {
-            key(code, .maskShift)
-        } else if let lower = character.lowercased().first, character.isUppercase, let code = plainKeys[lower] {
-            key(code, .maskShift)
-        } else {
-            skipped += 1
+        var code = plainKeys[character]
+        var needsShift = false
+        if code == nil {
+            needsShift = true
+            code = shiftedKeys[character]
+            if code == nil, character.isUppercase, let lower = character.lowercased().first {
+                code = plainKeys[lower]
+            }
         }
+        guard let found = code else {
+            skipped += 1
+            continue
+        }
+        if needsShift != shifted {
+            holdShift(needsShift)
+            shifted = needsShift
+        }
+        key(found, shifted ? .maskShift : [])
     }
+    if shifted { holdShift(false) }
     return skipped
 }
 
