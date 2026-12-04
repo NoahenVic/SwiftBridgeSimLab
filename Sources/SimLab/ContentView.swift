@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var taps = 0
     @State private var lastTap = "no tap yet"
     @State private var typed = ""
+    @State private var presses = 0
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -49,6 +50,10 @@ struct ContentView: View {
 
                 Text(lastTap)
                     .font(.footnote.monospaced())
+
+                Button("Pressed \(presses) times") { presses += 1 }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.white.opacity(0.3))
 
                 TextField("Type here", text: $typed)
                     .focused($typing)
