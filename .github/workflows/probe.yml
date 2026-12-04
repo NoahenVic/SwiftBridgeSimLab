@@ -1,5 +1,5 @@
-# A lab experiment, not part of SwiftBridge: which picture format gives a real
-# picture when the runner's display is recorded with ffmpeg, and at what cost.
+# A lab experiment, not part of SwiftBridge: does recording the display with
+# ffmpeg still give a real picture after the display's size is changed?
 name: Probe
 
 run-name: "Probe [${{ inputs.note }}]"
@@ -19,29 +19,50 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
-      - name: Record the display in each format
+      - uses: actions/checkout@v4
+
+      - name: Record the display at several sizes
         run: |
           set +e
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift &
           command -v ffmpeg > /dev/null || brew install ffmpeg > /dev/null 2>&1
+          wait
+          H="$RUNNER_TEMP/sim_screen"
           mkdir -p out
           open -a TextEdit
           sleep 3
-          echo "=== formats the display offers"
-          ffmpeg -hide_banner -f avfoundation -pixel_format none -i "Capture screen 0:none" -t 1 -f null - 2>&1 | grep -i -A 12 "pixel format" | head -n 20
-          for FORMAT in nv12 bgr0 uyvy422 yuyv422 0rgb default; do
-            echo "=== $FORMAT"
-            if [ "$FORMAT" = default ]; then CHOICE=""; else CHOICE="-pixel_format $FORMAT"; fi
-            ffmpeg -hide_banner -loglevel error -benchmark -f avfoundation -framerate 60 -capture_cursor 0 \
-              $CHOICE -i "Capture screen 0:none" -t 5 -vf "crop=456:600:0:0" \
+
+          record() {
+            # $1 names the picture, $2 is the format, $3 any extra input options.
+            ffmpeg -hide_banner -loglevel error -f avfoundation -framerate 60 -capture_cursor 0 \
+              -pixel_format "$2" $3 -i "Capture screen 0:none" -t 3 \
               -c:v libx264 -preset ultrafast -tune zerolatency -crf 25 -pix_fmt yuv420p \
-              -fps_mode passthrough -y "out/$FORMAT.mp4" 2>&1 | grep -v "not linked\|IOServiceMatching" | tail -n 4
-            echo "frames: $(ffprobe -v error -count_frames -select_streams v:0 \
-              -show_entries stream=nb_read_frames,width,height -of csv=p=0 "out/$FORMAT.mp4")"
-            ffmpeg -hide_banner -loglevel error -i "out/$FORMAT.mp4" -vf "select=eq(n\,40)" -frames:v 1 -y "out/$FORMAT.png"
-            rm -f "out/$FORMAT.mp4"
+              -fps_mode passthrough -y out/clip.mp4 2>&1 | grep -v "not linked\|IOServiceMatching" | tail -n 3
+            echo "$1: $(ffprobe -v error -count_frames -select_streams v:0 \
+              -show_entries stream=nb_read_frames,width,height -of csv=p=0 out/clip.mp4)"
+            ffmpeg -hide_banner -loglevel error -i out/clip.mp4 -vf "select=eq(n\,30),scale=640:-2" \
+              -frames:v 1 -y "out/$1.png"
+            rm -f out/clip.mp4
+          }
+
+          echo "=== as the runner starts"
+          "$H" window; "$H" check
+          screencapture -x out/start-screencapture.png
+          record start-nv12 nv12
+          record start-bgr0 bgr0
+
+          for SIZE in "1600 1200" "1920 1080" "1280 960"; do
+            NAME=$(echo "$SIZE" | tr ' ' x)
+            echo "=== display at $NAME"
+            "$H" display $SIZE
+            sleep 3
+            system_profiler SPDisplaysDataType | grep -i "resolution"
+            screencapture -x "out/$NAME-screencapture.png"
+            record "$NAME-nv12" nv12
+            record "$NAME-bgr0" bgr0
+            record "$NAME-bgr0-sized" bgr0 "-video_size $NAME"
           done
-          screencapture -x out/screencapture.png
           exit 0
 
       - name: Keep results
