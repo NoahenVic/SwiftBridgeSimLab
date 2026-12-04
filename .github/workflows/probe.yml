@@ -1,5 +1,5 @@
-# A lab experiment, not part of SwiftBridge: measures which ways of seeing and
-# touching the simulator work on a GitHub runner, and how fast each one is.
+# A lab experiment, not part of SwiftBridge: which picture format gives a real
+# picture when the runner's display is recorded with ffmpeg, and at what cost.
 name: Probe
 
 run-name: "Probe [${{ inputs.note }}]"
@@ -17,196 +17,31 @@ permissions:
 jobs:
   probe:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Compile helper
-        run: |
-          swiftc -swift-version 5 -O -o "$RUNNER_TEMP/simscreen" probe/simscreen/main.swift
-          (
-            export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-            command -v ffmpeg > /dev/null || brew install ffmpeg || true
-          ) > "$RUNNER_TEMP/brew.log" 2>&1 &
-
-      - name: Pick a simulator
-        run: |
-          FILTER='
-            [ .devices | to_entries
-              | map(select(.key | test("SimRuntime\\.iOS-")))
-              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
-              | .[] | .key as $runtime | .value[]
-              | select(.isAvailable)
-              | { udid, name, runtime: $runtime } ] as $all
-            | ( ($all | map(select(.name | test("^iPhone [0-9]+ Pro$"))) | first)
-                // ($all | map(select(.name | startswith("iPhone"))) | first) )
-            | "\(.udid)\t\(.name)\t\(.runtime)"
-          '
-          PICK=$(xcrun simctl list devices available -j | jq -r "$FILTER")
-          IFS=$'\t' read -r UDID NAME RUNTIME <<< "$PICK"
-          echo "Using $NAME"
-          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
-
-      - name: Compile app
-        run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
-          xcodegen generate
-          xcodebuild -project SimLab.xcodeproj -scheme SimLab -configuration Debug \
-            -destination "id=$SIM_UDID" -derivedDataPath build -quiet CODE_SIGNING_ALLOWED=NO build
-
-      - name: Boot simulator
-        run: |
-          xcrun simctl boot "$SIM_UDID" > /dev/null 2>&1 || true
-          xcrun simctl bootstatus "$SIM_UDID" -b
-
-      - name: Install and launch
-        run: |
-          APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
-          xcrun simctl install "$SIM_UDID" "$APP"
-          xcrun simctl launch "$SIM_UDID" com.example.SimLab
-
-      - name: Window, touch and typing
+      - name: Record the display in each format
         run: |
           set +e
-          H="$RUNNER_TEMP/simscreen"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          command -v ffmpeg > /dev/null || brew install ffmpeg > /dev/null 2>&1
           mkdir -p out
-          say() { echo "[$(date +%T)] $*"; }
-          shot() { xcrun simctl io "$SIM_UDID" screenshot --type=jpeg "out/$1.jpg" > /dev/null 2>&1; }
-
-          say "switching the display"
-          "$H" display 1600 1200
-          defaults write com.apple.dock autohide -bool true
-          killall Dock
-          say "opening the Simulator"
-          open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID"
-          for attempt in $(seq 1 120); do
-            "$H" window > /dev/null 2>&1 && break
-            sleep 0.5
-          done
-          say "window is there: $("$H" window)"
-          sleep 4
-          say "point accurate"
-          "$H" front
-          "$H" do "key 19 cmd"
-          sleep 2
-          "$H" place 40 60
-          sleep 1
-          say "window: $("$H" window)"
-          screencapture -x out/display-1-point.png
-          say "menu items"
-          osascript -e 'tell application "System Events" to tell process "Simulator" to get name of every menu item of menu "Window" of menu bar 1'
-
-          read -r WID X Y W HH <<< "$("$H" window)"
-          say "first click, expect a tap near 201, 437"
-          "$H" do "click $(( X + 228 )) $(( Y + 516 ))"
-          sleep 2; shot sim-1-click
-          say "second click, expect a tap near 101, 200"
-          "$H" do "click $(( X + 128 )) $(( Y + 279 ))"
-          sleep 2; shot sim-2-click
-          say "a drag, which the app should not count as a tap"
-          "$H" do "down $(( X + 228 )) $(( Y + 700 ))" "move $(( X + 228 )) $(( Y + 600 ))" "move $(( X + 228 )) $(( Y + 500 ))" "up $(( X + 228 )) $(( Y + 500 ))"
-          sleep 1; shot sim-3-drag
-          say "typing"
-          "$H" do "text $(printf 'Hello 123' | base64)"
-          sleep 2; shot sim-4-typed
-          say "home by Command-Shift-H"
-          "$H" do "key 4 cmd+shift"
-          sleep 2; shot sim-5-home
-          xcrun simctl launch "$SIM_UDID" com.example.SimLab > /dev/null
+          open -a TextEdit
           sleep 3
-
-          say "a larger window"
-          "$H" place 40 30 548 1168
-          sleep 2
-          say "window: $("$H" window)"
-          screencapture -x out/display-2-larger.png
-          read -r WID X Y W HH <<< "$("$H" window)"
-          # The same spot as the first click, scaled with the window.
-          "$H" do "click $(( X + W / 2 )) $(( Y + HH * 516 / 972 ))"
-          sleep 2; shot sim-6-click-larger
-
-          say "without device bezels"
-          osascript -e 'tell application "System Events" to tell process "Simulator" to click menu item "Show Device Bezels" of menu "Window" of menu bar 1'
-          sleep 3
-          say "window: $("$H" window)"
-          "$H" info | grep -A 12 '"windows"'
-          screencapture -x out/display-3-no-bezels.png
-          read -r WID X Y W HH <<< "$("$H" window)"
-          "$H" do "click $(( X + W / 2 )) $(( Y + HH / 2 ))"
-          sleep 2; shot sim-7-click-no-bezels
-          osascript -e 'tell application "System Events" to tell process "Simulator" to click menu item "Show Device Bezels" of menu "Window" of menu bar 1'
-          sleep 2
-          say "window with bezels again: $("$H" window)"
-
-          say "single pictures from simctl"
-          for attempt in 1 2 3 4 5; do
-            START=$(python3 -c 'import time; print(time.time())')
-            xcrun simctl io "$SIM_UDID" screenshot --type=jpeg - 2> /dev/null | wc -c
-            python3 -c "import time; print('one simctl screenshot took %.0f ms' % ((time.time() - $START) * 1000))"
+          echo "=== formats the display offers"
+          ffmpeg -hide_banner -f avfoundation -pixel_format none -i "Capture screen 0:none" -t 1 -f null - 2>&1 | grep -i -A 12 "pixel format" | head -n 20
+          for FORMAT in nv12 bgr0 uyvy422 yuyv422 0rgb default; do
+            echo "=== $FORMAT"
+            if [ "$FORMAT" = default ]; then CHOICE=""; else CHOICE="-pixel_format $FORMAT"; fi
+            ffmpeg -hide_banner -loglevel error -benchmark -f avfoundation -framerate 60 -capture_cursor 0 \
+              $CHOICE -i "Capture screen 0:none" -t 5 -vf "crop=456:600:0:0" \
+              -c:v libx264 -preset ultrafast -tune zerolatency -crf 25 -pix_fmt yuv420p \
+              -fps_mode passthrough -y "out/$FORMAT.mp4" 2>&1 | grep -v "not linked\|IOServiceMatching" | tail -n 4
+            echo "frames: $(ffprobe -v error -count_frames -select_streams v:0 \
+              -show_entries stream=nb_read_frames,width,height -of csv=p=0 "out/$FORMAT.mp4")"
+            ffmpeg -hide_banner -loglevel error -i "out/$FORMAT.mp4" -vf "select=eq(n\,40)" -frames:v 1 -y "out/$FORMAT.png"
+            rm -f "out/$FORMAT.mp4"
           done
-          exit 0
-
-      - name: Capture the window
-        run: |
-          set +e
-          H="$RUNNER_TEMP/simscreen"
-          say() { echo "[$(date +%T)] $*"; }
-          for attempt in $(seq 1 150); do
-            command -v ffmpeg > /dev/null && break
-            sleep 2
-          done
-          say "ffmpeg: $(command -v ffmpeg)"
-          "$H" front
-
-          measure() {
-            # $1 names the test, $2 is the encoder with its options.
-            read -r WID X Y W HH <<< "$("$H" window)"
-            W=$(( W / 2 * 2 )); HH=$(( HH / 2 * 2 ))
-            say "=== $1: window $WID at $X,$Y, ${W}x${HH}"
-            ( "$H" capture "$WID" "$W" "$HH" 60 2> "out/$1.log" \
-                | ffmpeg -hide_banner -loglevel error -f rawvideo -pix_fmt nv12 -s "${W}x${HH}" \
-                    -framerate 60 -i pipe:0 $2 -fps_mode passthrough -y "out/$1.mp4" ) &
-            sleep 10
-            pkill -f "simscreen capture"
-            sleep 2
-            cat "out/$1.log"
-            echo "encoded: $(ffprobe -v error -count_frames -select_streams v:0 \
-              -show_entries stream=nb_read_frames,width,height -of csv=p=0 "out/$1.mp4")"
-            ls -l "out/$1.mp4"
-          }
-
-          read -r WID X Y W HH <<< "$("$H" window)"
-          W=$(( W / 2 * 2 )); HH=$(( HH / 2 * 2 ))
-          say "=== counting only: window $WID, ${W}x${HH}"
-          "$H" count "$WID" "$W" "$HH" 60 2> out/count.log &
-          sleep 8
-          pkill -f "simscreen count"
-          sleep 1
-          cat out/count.log
-
-          measure software "-c:v libx264 -preset ultrafast -tune zerolatency -crf 25"
-          measure hardware "-c:v h264_videotoolbox -realtime 1 -b:v 3000k"
-
-          say "=== the whole display through ffmpeg"
-          ffmpeg -hide_banner -f avfoundation -list_devices true -i "" 2>&1 | grep -i -A 6 "video devices"
-          ffmpeg -hide_banner -loglevel error -f avfoundation -framerate 60 -capture_cursor 0 \
-            -pixel_format nv12 -i "Capture screen 0:none" -t 8 \
-            -c:v libx264 -preset ultrafast -tune zerolatency -crf 25 -fps_mode passthrough -y out/display.mp4
-          echo "encoded: $(ffprobe -v error -count_frames -select_streams v:0 \
-            -show_entries stream=nb_read_frames,width,height -of csv=p=0 out/display.mp4)"
-
-          say "=== how busy the Mac is while capturing and encoding"
-          read -r WID X Y W HH <<< "$("$H" window)"
-          W=$(( W / 2 * 2 )); HH=$(( HH / 2 * 2 ))
-          ( "$H" capture "$WID" "$W" "$HH" 60 2> /dev/null \
-              | ffmpeg -hide_banner -loglevel error -f rawvideo -pix_fmt nv12 -s "${W}x${HH}" \
-                  -framerate 60 -i pipe:0 -c:v libx264 -preset ultrafast -tune zerolatency -crf 25 \
-                  -fps_mode passthrough -f null - ) &
-          sleep 4
-          top -l 2 -n 8 -o cpu -stats command,cpu | tail -n 10
-          pkill -f "simscreen capture"
-          sleep 1
-          rm -f out/display.mp4
+          screencapture -x out/screencapture.png
           exit 0
 
       - name: Keep results
