@@ -17,16 +17,47 @@ targets:
       - name: Diagnose the display
         basedOnDependencyAnalysis: false
         script: |
-          one() { tr -s ' \t' ' ' | tr '\n' ';' | cut -c1-270; }
-          echo "error: D1 $(pmset -g 2>&1 | grep -E 'displaysleep|powermode| sleep |lowpowermode' | one)"
-          echo "error: D2 idle=$(ioreg -c IOHIDSystem 2>&1 | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}')s"
-          echo "error: D3 $(pmset -g assertions 2>&1 | grep -iE 'PreventUserIdleDisplaySleep|UserIsActive|PreventUserIdleSystemSleep' | head -5 | one)"
-          echo "error: D4 $(system_profiler SPDisplaysDataType 2>&1 | grep -iE 'resolution|hz|asleep|online|mirror' | one)"
-          echo "error: D5 $(pmset -g powerstate IODisplayWrangler 2>&1 | tail -n 3 | one)"
-          echo "error: D6 $(uptime | sed 's/.*load/load/') $(ps -Ao pcpu,comm -r | sed -n '2,7p' | awk '{n=split($2,a,"/"); printf "%s=%s ", a[n], $1}')"
-          echo "error: D7 $(pmset -g log 2>/dev/null | grep -iE 'Display is turned|Sleep  |Wake  ' | tail -n 3 | one)"
-          nohup caffeinate -u -t 20 > /dev/null 2>&1 &
-          echo "error: D8 told macOS a user is active at $(date +%H:%M:%S)"
+          /usr/bin/python3 - <<'EOF'
+          import ctypes, hashlib, subprocess, time
+          def shots(command, kind):
+              seen = []
+              start = time.time()
+              for index in range(9):
+                  path = f"/tmp/diag-{kind}-{index}.bmp"
+                  subprocess.run(command + [path], capture_output=True)
+                  try:
+                      mark = hashlib.md5(open(path, "rb").read()).hexdigest()[:3]
+                  except OSError:
+                      mark = "none"
+                  seen.append(f"{time.time() - start:.2f}={mark}")
+              print(f"error: {kind} " + " ".join(seen), flush=True)
+          shots(["xcrun", "simctl", "io", "booted", "screenshot", "--type=bmp"], "E1-simulator")
+          shots(["screencapture", "-x", "-t", "bmp"], "E2-mac-screen")
+          try:
+              cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+              cv = ctypes.CDLL("/System/Library/Frameworks/CoreVideo.framework/CoreVideo")
+              display = cg.CGMainDisplayID()
+              cg.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
+              cg.CGDisplayModeGetRefreshRate.restype = ctypes.c_double
+              cg.CGDisplayModeGetRefreshRate.argtypes = [ctypes.c_void_p]
+              mode = cg.CGDisplayCopyDisplayMode(display)
+              class Time(ctypes.Structure):
+                  _fields_ = [("value", ctypes.c_int64), ("scale", ctypes.c_int32), ("flags", ctypes.c_int32)]
+              link = ctypes.c_void_p()
+              made = cv.CVDisplayLinkCreateWithCGDisplay(display, ctypes.byref(link))
+              cv.CVDisplayLinkGetNominalOutputVideoRefreshPeriod.restype = Time
+              cv.CVDisplayLinkGetNominalOutputVideoRefreshPeriod.argtypes = [ctypes.c_void_p]
+              period = cv.CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link) if made == 0 else Time(0, 0, 0)
+              print(
+                  f"error: E3 mode refresh {cg.CGDisplayModeGetRefreshRate(mode)} "
+                  f"asleep {cg.CGDisplayIsAsleep(display)} active {cg.CGDisplayIsActive(display)} "
+                  f"size {cg.CGDisplayPixelsWide(display)}x{cg.CGDisplayPixelsHigh(display)} "
+                  f"link {made} period {period.value}/{period.scale} flags {period.flags}",
+                  flush=True,
+              )
+          except Exception as error:
+              print(f"error: E3 failed {error}", flush=True)
+          EOF
           exit 1
     settings:
       base:
