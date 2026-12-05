@@ -13,6 +13,42 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
+    preBuildScripts:
+      - name: Diagnose
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 - <<'EOF'
+          import subprocess
+
+          def sample(name):
+              out = subprocess.run(
+                  ["top", "-l", "2", "-s", "2", "-n", "9", "-o", "cpu", "-stats", "command,cpu"],
+                  capture_output=True, text=True,
+              ).stdout
+              last = out.split("Processes:")[-1].splitlines()
+              usage = next((line for line in last if line.startswith("CPU usage")), "")
+              rows = []
+              seen_header = False
+              for line in last:
+                  if line.startswith("COMMAND"):
+                      seen_header = True
+                      continue
+                  if seen_header and line.strip():
+                      parts = line.rsplit(None, 1)
+                      if len(parts) == 2:
+                          rows.append(parts[0].strip().replace(" ", "_")[:18] + "=" + parts[1])
+              print(f"error: {name} {usage.replace('CPU usage: ', '')} | " + " ".join(rows), flush=True)
+
+          cores = subprocess.run(["sysctl", "-n", "hw.ncpu", "hw.memsize"], capture_output=True, text=True).stdout.split()
+          gpu = subprocess.run(
+              "system_profiler SPDisplaysDataType 2>/dev/null | grep -iE 'chipset|metal|vendor|type:' | tr -s ' ' | tr '\\n' ';'",
+              shell=True, capture_output=True, text=True,
+          ).stdout[:200]
+          print(f"error: T0 cores {cores} gpu {gpu}", flush=True)
+          for index in range(1, 7):
+              sample(f"T{index}")
+          EOF
+          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab
