@@ -4,21 +4,26 @@ import SwiftUI
 /// something behind it to show: on flat black it would look like a grey box.
 struct Sky: View {
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.00, green: 0.20, blue: 0.56),
-                    Color(red: 0.00, green: 0.41, blue: 0.90),
-                    Color(red: 0.16, green: 0.60, blue: 0.98),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            // Soft clouds, as in the icon.
-            cloud(width: 460, height: 170, opacity: 0.30).offset(x: -120, y: -260)
-            cloud(width: 400, height: 150, opacity: 0.22).offset(x: 150, y: 40)
-            cloud(width: 540, height: 220, opacity: 0.34).offset(x: 30, y: 370)
+        LinearGradient(
+            colors: [
+                Color(red: 0.00, green: 0.20, blue: 0.56),
+                Color(red: 0.00, green: 0.41, blue: 0.90),
+                Color(red: 0.16, green: 0.60, blue: 0.98),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        // Soft clouds, as in the icon. They lie over the sky and take no
+        // room of their own: a cloud wider than the screen must not make
+        // the screen wider.
+        .overlay {
+            ZStack {
+                cloud(width: 460, height: 170, opacity: 0.30).offset(x: -120, y: -260)
+                cloud(width: 400, height: 150, opacity: 0.22).offset(x: 150, y: 40)
+                cloud(width: 540, height: 220, opacity: 0.34).offset(x: 30, y: 370)
+            }
         }
+        .clipped()
         .ignoresSafeArea()
     }
 
