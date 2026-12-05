@@ -187,6 +187,14 @@ jobs:
           fi
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           xcrun simctl install "$SIM_UDID" "$APP"
+          # An AI agent asks what is on the screen by name, which the app
+          # tells iOS accessibility. An app only does that in full when
+          # accessibility is on as it starts, so it is switched on first.
+          if [ "$DESCRIBE" = "1" ]; then
+            for KEY in AccessibilityEnabled ApplicationAccessibilityEnabled; do
+              xcrun simctl spawn "$SIM_UDID" defaults write com.apple.Accessibility "$KEY" -bool true || true
+            done
+          fi
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 
@@ -241,47 +249,6 @@ jobs:
             echo "Using the Simulator's own window: $("$HELPER" window || true)"
           else
             echo "The Simulator's window cannot be used here; using WebDriverAgent"
-          fi
-
-          # An AI agent asks what is on the screen by name. The device only
-          # starts describing its screen once somebody asks, and getting
-          # there was measured at 9 seconds to over a minute, during which a
-          # small Mac has little time for anything else. So it is asked now,
-          # in the background, and that is over before the session opens.
-          if [ "$DESCRIBE" = "1" ] && [ "$ROUTE" = window ]; then
-            (
-              # Asks until the device names something on its screen, for the
-              # given number of seconds at most.
-              ask() {
-                UNTIL=$(( $(date +%s) + $1 ))
-                while [ "$(date +%s)" -lt "$UNTIL" ]; do
-                  if "$HELPER" describing; then
-                    return 0
-                  fi
-                  sleep 2
-                done
-                return 1
-              }
-              if ask 150; then
-                # The app that was running when the device began was seen to
-                # describe one field of its first screen and nothing else. An
-                # app that starts on a device that already describes its
-                # screen describes all of it. So the app is started afresh,
-                # and given the time it then takes to appear: up to a minute.
-                xcrun simctl launch --terminate-running-process "$SIM_UDID" "$APP_BUNDLE_ID" > /dev/null 2>&1 || true
-                sleep 5
-                if ask 90; then
-                  echo "The device describes its screen"
-                else
-                  echo "The device has not described the app since it was started again"
-                fi
-              else
-                echo "The device did not start describing its screen"
-              fi
-              touch "$RUNNER_TEMP/described.done"
-            ) > "$RUNNER_TEMP/described.log" 2>&1 &
-          else
-            touch "$RUNNER_TEMP/described.done"
           fi
           echo "route=$ROUTE" >> "$GITHUB_OUTPUT"
           echo "SCREEN_ROUTE=$ROUTE" >> "$GITHUB_ENV"
@@ -371,14 +338,6 @@ jobs:
             tail -n 5 "$RUNNER_TEMP/tools.log" 2> /dev/null || true
             echo "The video encoder is not installed; the session will show single pictures"
           fi
-          # The same goes for a device that was asked to describe its screen.
-          for attempt in $(seq 1 270); do
-            if [ -f "$RUNNER_TEMP/described.done" ]; then
-              break
-            fi
-            sleep 1
-          done
-          cat "$RUNNER_TEMP/described.log" 2> /dev/null || true
 
       - name: Open session
         env:
