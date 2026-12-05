@@ -39,9 +39,10 @@ targets:
           except OSError as error:
               lines = [f"no log: {error}"]
           print(f"error: T2 {len(lines)} log lines", flush=True)
-          keep = [line for line in lines if re.search(r"ERR|WRN|egistered|etry|imeout|lost|connIndex", line)]
-          for index, line in enumerate(keep[-22:]):
-              print(f"error: T3.{index:02d} {hide(line)[:260]}", flush=True)
+          keep = [line for line in lines[20:] if "ended abruptly" not in line and "curve preferences" not in line]
+          print(f"error: T2b {sum('ended abruptly' in line for line in lines)} lines about requests cut off", flush=True)
+          for index, line in enumerate(keep[-7:]):
+              print(f"error: T3.{index:02d} {hide(line)[:230]}", flush=True)
           EOF
           exit 1
     settings:
