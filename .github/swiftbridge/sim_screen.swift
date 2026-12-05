@@ -11,6 +11,8 @@
 //   sim_screen window                prints "id x y width height" of the device
 //                                    window, then the display's width and height
 //   sim_screen serve                 takes input commands, one per line
+//   sim_screen elements              prints what is in the device window, as
+//                                    macOS accessibility describes it, in JSON
 //
 // Input commands give positions in points on the Mac's screen:
 //   down X Y | move X Y | up X Y     the mouse button, for taps and drags
@@ -219,6 +221,133 @@ func perform(_ line: String) -> Bool {
     return true
 }
 
+// MARK: - What is on the screen
+
+/// One attribute of an accessibility element, or nothing when it has none.
+func axValue(_ element: AXUIElement, _ name: String) -> AnyObject? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+    return value
+}
+
+/// Several attributes in one question, which is far quicker than asking for
+/// each: every question goes to the Simulator and from there to the device.
+func axValues(_ element: AXUIElement, _ names: [String]) -> [AnyObject?] {
+    var values: CFArray?
+    let asked = AXUIElementCopyMultipleAttributeValues(
+        element, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values
+    )
+    if asked == .success, let all = values as? [AnyObject], all.count == names.count {
+        return all.map { $0 as AnyObject? }
+    }
+    return names.map { axValue(element, $0) }
+}
+
+func axText(_ value: AnyObject?) -> String {
+    var text = ""
+    if let string = value as? String {
+        text = string
+    } else if let attributed = value as? NSAttributedString {
+        text = attributed.string
+    } else if let number = value as? NSNumber {
+        text = number.stringValue
+    }
+    return String(text.prefix(400))
+}
+
+func axFlag(_ value: AnyObject?) -> Bool? {
+    guard let value = value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+    return (value as? NSNumber)?.boolValue
+}
+
+func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
+    guard let position = position, let size = size,
+          CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
+    else { return nil }
+    var origin = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+          AXValueGetValue(size as! AXValue, .cgSize, &extent),
+          origin.x.isFinite, origin.y.isFinite, extent.width.isFinite, extent.height.isFinite
+    else { return nil }
+    return CGRect(origin: origin, size: extent)
+}
+
+/// Everything macOS accessibility says is in the device window: the window's
+/// own buttons and, among them, what the app on the device shows. The
+/// Simulator passes the device's accessibility on to the Mac, so nothing has
+/// to be installed on the device for this.
+///
+/// Elements come in the order they are met, each with how deep it lies, and
+/// with positions in points on the Mac's screen, as the mouse uses them.
+func screenElements() -> [String: Any]? {
+    guard let window = deviceWindow() else { return nil }
+    let app = AXUIElementCreateApplication(window.process)
+    AXUIElementSetMessagingTimeout(app, 3)
+
+    // The device's window is the one that lies where the picture is taken.
+    var top: AXUIElement?
+    var nearest = CGFloat.greatestFiniteMagnitude
+    let windows: [AXUIElement] = (axValue(app, "AXWindows") as? [AXUIElement]) ?? []
+    for candidate in windows {
+        let placed = axValues(candidate, ["AXPosition", "AXSize"])
+        guard let frame = axFrame(placed[0], placed[1]) else { continue }
+        let off = abs(frame.minX - window.frame.minX) + abs(frame.minY - window.frame.minY)
+            + abs(frame.width - window.frame.width) + abs(frame.height - window.frame.height)
+        if off < nearest {
+            nearest = off
+            top = candidate
+        }
+    }
+    guard let root = top else { return nil }
+
+    let names = [
+        "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
+        "AXHelp", "AXIdentifier", "AXPosition", "AXSize", "AXEnabled", "AXFocused",
+        "AXSelected", "AXChildren",
+    ]
+    // A screen has a few dozen elements. The limits are for one that never
+    // ends, such as a list that makes its rows as they are asked for.
+    let deadline = Date().addingTimeInterval(10)
+    var found: [[String: Any]] = []
+    var cut = false
+
+    func walk(_ element: AXUIElement, _ depth: Int) {
+        if found.count >= 800 || depth > 60 || Date() > deadline {
+            cut = true
+            return
+        }
+        let values = axValues(element, names)
+        var entry: [String: Any] = [
+            "depth": depth,
+            "role": axText(values[0]),
+            "subrole": axText(values[1]),
+            "kind": axText(values[2]),
+            "title": axText(values[3]),
+            "label": axText(values[4]),
+            "value": axText(values[5]),
+            "help": axText(values[6]),
+            "id": axText(values[7]),
+        ]
+        if let frame = axFrame(values[8], values[9]) {
+            entry["x"] = Double(frame.minX)
+            entry["y"] = Double(frame.minY)
+            entry["width"] = Double(frame.width)
+            entry["height"] = Double(frame.height)
+        }
+        if let enabled = axFlag(values[10]) { entry["enabled"] = enabled }
+        if let focused = axFlag(values[11]) { entry["focused"] = focused }
+        if let selected = axFlag(values[12]) { entry["selected"] = selected }
+        found.append(entry)
+        let children: [AXUIElement] = (values[13] as? [AXUIElement]) ?? []
+        for child in children {
+            walk(child, depth + 1)
+        }
+    }
+    walk(root, 0)
+    return ["elements": found, "cut": cut]
+}
+
 // MARK: - Commands
 
 let arguments = CommandLine.arguments
@@ -255,6 +384,12 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
+case "elements":
+    guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
+    guard JSONSerialization.isValidJSONObject(seen),
+          let data = try? JSONSerialization.data(withJSONObject: seen)
+    else { fail("what is on the screen could not be written down") }
+    FileHandle.standardOutput.write(data)
 default:
-    fail("usage: sim_screen check | display | window | serve")
+    fail("usage: sim_screen check | display | window | serve | elements")
 }

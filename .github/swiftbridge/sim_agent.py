@@ -90,6 +90,27 @@ SHORTEST_PRESS = 0.05
 # With the encoder silent for this long, what it has sent is a whole frame.
 QUIET = 0.02
 
+# The most elements of the screen that one answer lists, and the longest a
+# name or a value in it may be.
+MAX_ELEMENTS = 250
+MAX_NAME = 200
+# Kinds of element that are worth listing even without a name, because they
+# can be touched.
+TOUCHED = {
+    "button", "link", "text field", "secure text field", "search field", "text area",
+    "switch", "toggle", "check box", "slider", "stepper", "picker", "picker wheel",
+    "pop up button", "menu button", "segmented control", "radio button", "tab", "cell",
+}
+# Kinds that only hold other elements. Their names say little, and a tap in
+# their middle lands on whatever happens to be there.
+HOLDERS = {
+    "application", "window", "group", "other", "scroll area", "scroll view", "table",
+    "collection view", "list", "outline", "layout area", "split group", "tab group",
+    "tab bar", "navigation bar", "toolbar", "unknown",
+}
+# What macOS calls an element more exactly than by its role.
+SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle"}
+
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # The start of a unit inside an H.264 stream, with the byte that says its kind.
 UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
@@ -364,6 +385,55 @@ def coordinate(value):
     return number
 
 
+def kind_of(name):
+    """An element's kind in plain words. "AXStaticText", as macOS calls it,
+    and "XCUIElementTypeStaticText", as WebDriverAgent does, both become
+    "text"."""
+    for prefix in ("XCUIElementType", "AX"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower()
+    return "text" if words == "static text" else words
+
+
+def flagged(value):
+    """Whether a yes-or-no fact about an element is a yes. WebDriverAgent
+    writes them as "1" and "0"."""
+    return value in (True, 1, "1", "true")
+
+
+def listing(kind, name, value, box, screen, disabled=False, selected=False, focused=False):
+    """One element as it is listed, or nothing when it is not worth listing:
+    off the screen, or with neither a name nor a way to be touched.
+
+    `box` is (left, top, width, height) and `screen` the size of the screen,
+    both in the unit that touches are sent in.
+    """
+    name = " ".join(str(name or "").split())[:MAX_NAME]
+    value = " ".join(str(value or "").split())[:MAX_NAME]
+    if kind in HOLDERS or not (name or value or kind in TOUCHED):
+        return None
+    if not name and kind == "text":
+        name, value = value, ""
+    if value == name:
+        value = ""
+    left, top, width, height = box
+    right, bottom = min(left + width, screen[0]), min(top + height, screen[1])
+    left, top = max(left, 0), max(top, 0)
+    # What is left of it on the screen must be large enough to touch.
+    if right - left < screen[0] / 200 or bottom - top < screen[1] / 400:
+        return None
+    entry = {
+        "kind": kind, "label": name, "value": value,
+        "x": round(left, 4), "y": round(top, 4),
+        "width": round(right - left, 4), "height": round(bottom - top, 4),
+    }
+    for flag, set_ in (("disabled", disabled), ("selected", selected), ("focused", focused)):
+        if set_:
+            entry[flag] = True
+    return entry
+
+
 class Window:
     """The simulator as its own window on the Mac's screen.
 
@@ -385,6 +455,8 @@ class Window:
         self.capture = {"rate": WINDOW_RATE}
         self.input = None
         self.pressed_at = 0.0
+        # One reading of the screen's elements at a time.
+        self.reading = threading.Lock()
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -498,6 +570,44 @@ class Window:
                 except Exception as error:
                     log(f"picture failed: {error}")
                     time.sleep(1)
+
+    # Reading
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is as fractions of the picture.
+
+        The Simulator passes the device's accessibility on to the Mac, so the
+        helper reads it from the Simulator's window like any Mac app's."""
+        with self.reading:
+            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
+        if found.returncode != 0:
+            raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
+        seen = json.loads(found.stdout)
+        across, down = max(self.width - 1, 1), max(self.height - 1, 1)
+        listed = []
+        for element in seen["elements"]:
+            log("PROBE %(depth)s %(role)s/%(subrole)s kind=%(kind)r title=%(title)r label=%(label)r "
+                "value=%(value)r help=%(help)r id=%(id)r" % element
+                + " box=%s,%s,%s,%s" % tuple(element.get(key) for key in ("x", "y", "width", "height"))
+                + " flags=%s/%s/%s" % tuple(element.get(key) for key in ("enabled", "focused", "selected")))
+            if element["depth"] == 0 or "x" not in element:
+                continue
+            entry = listing(
+                kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"]),
+                element["label"] or element["title"], element["value"],
+                (
+                    (element["x"] - self.left) / across, (element["y"] - self.top) / down,
+                    element["width"] / across, element["height"] / down,
+                ),
+                (1.0, 1.0),
+                disabled=element.get("enabled") is False,
+                selected=element.get("selected") is True,
+                focused=element.get("focused") is True,
+            )
+            if entry:
+                listed.append(entry)
+        return {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
 
     # Touching
 
@@ -685,6 +795,36 @@ class WebDriver:
 
     def home(self):
         self.post("/wda/pressButton", {"name": "home"})
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is in the device's points."""
+        with self.lock:
+            tree = wda("GET", f"/session/{self.session}/source?format=json", timeout=30)["value"]
+        listed = []
+
+        def walk(node, depth):
+            if not isinstance(node, dict) or depth > 80:
+                return
+            box = node.get("rect") or {}
+            if flagged(node.get("isVisible", True)) and all(
+                    isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
+                entry = listing(
+                    kind_of(str(node.get("type") or "")),
+                    node.get("label") or node.get("name"), node.get("value"),
+                    (box["x"], box["y"], box["width"], box["height"]),
+                    (self.width, self.height),
+                    disabled=not flagged(node.get("isEnabled", True)),
+                    selected=flagged(node.get("isSelected")),
+                    focused=flagged(node.get("isFocused")),
+                )
+                if entry:
+                    listed.append(entry)
+            for child in node.get("children") or []:
+                walk(child, depth + 1)
+
+        walk(tree, 0)
+        return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 
     def live(self, message):
         raise ValueError("live input needs the window route")
@@ -1078,6 +1218,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(204)
             number, kind, data = frame
             self.reply(200, data, kind, {"X-Frame": str(number)})
+        elif url.path == "/elements":
+            try:
+                found = DEVICE.elements()
+            except Exception as error:
+                log(f"elements failed: {error}")
+                return self.reply(502, {"error": "what is on the screen could not be read"})
+            self.reply(200, found)
         elif url.path == "/video":
             self.stream_video()
         elif url.path == "/input":
