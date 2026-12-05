@@ -245,23 +245,39 @@ jobs:
 
           # An AI agent asks what is on the screen by name. The device only
           # starts describing its screen once somebody asks, and getting
-          # there was measured at 9 to 50 seconds, during which a small Mac
-          # has little time for anything else. So it is asked now, in the
-          # background, and that is over before the session opens.
+          # there was measured at 9 seconds to over a minute, during which a
+          # small Mac has little time for anything else. So it is asked now,
+          # in the background, and that is over before the session opens.
           if [ "$DESCRIBE" = "1" ] && [ "$ROUTE" = window ]; then
             (
-              UNTIL=$(( $(date +%s) + 150 ))
-              while [ "$(date +%s)" -lt "$UNTIL" ]; do
-                if "$HELPER" describing; then
-                  # The app that was running when the device began was seen
-                  # to describe one field of its first screen and nothing
-                  # else. Started afresh, it describes all of it.
-                  xcrun simctl launch --terminate-running-process "$SIM_UDID" "$APP_BUNDLE_ID" > /dev/null 2>&1 || true
+              # Asks until the device names something on its screen, for the
+              # given number of seconds at most.
+              ask() {
+                UNTIL=$(( $(date +%s) + $1 ))
+                while [ "$(date +%s)" -lt "$UNTIL" ]; do
+                  if "$HELPER" describing; then
+                    return 0
+                  fi
+                  sleep 2
+                done
+                return 1
+              }
+              if ask 150; then
+                # The app that was running when the device began was seen to
+                # describe one field of its first screen and nothing else. An
+                # app that starts on a device that already describes its
+                # screen describes all of it. So the app is started afresh,
+                # and given the time it then takes to appear: up to a minute.
+                xcrun simctl launch --terminate-running-process "$SIM_UDID" "$APP_BUNDLE_ID" > /dev/null 2>&1 || true
+                sleep 5
+                if ask 90; then
                   echo "The device describes its screen"
-                  break
+                else
+                  echo "The device has not described the app since it was started again"
                 fi
-                sleep 2
-              done
+              else
+                echo "The device did not start describing its screen"
+              fi
               touch "$RUNNER_TEMP/described.done"
             ) > "$RUNNER_TEMP/described.log" 2>&1 &
           else
@@ -356,7 +372,7 @@ jobs:
             echo "The video encoder is not installed; the session will show single pictures"
           fi
           # The same goes for a device that was asked to describe its screen.
-          for attempt in $(seq 1 180); do
+          for attempt in $(seq 1 270); do
             if [ -f "$RUNNER_TEMP/described.done" ]; then
               break
             fi
