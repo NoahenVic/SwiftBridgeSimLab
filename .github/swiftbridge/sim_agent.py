@@ -727,6 +727,7 @@ class Rebuild:
         self.stage = ""
         self.seconds = 0.0
         self.errors = []
+        self.built = ""       # the commit the app on the simulator was built from
 
     def ask(self):
         """Asks for a rebuild and returns its number. A request that arrives
@@ -801,6 +802,13 @@ class Rebuild:
             120,
         )
         self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)
+        # A request can arrive twice: when its answer is lost on the way back,
+        # it is sent again. The code is then the same as what is running, and
+        # building it once more would only restart the app under the user.
+        commit = self.commit()
+        if commit and commit == self.built:
+            log("rebuild: this code is already running")
+            return
         if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
             self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
@@ -827,6 +835,18 @@ class Rebuild:
             ["xcrun", "simctl", "launch", "--terminate-running-process", SIM_UDID, bundle],
             60,
         )
+        self.built = commit
+
+    def commit(self):
+        """The commit that is checked out, or nothing when git cannot say."""
+        try:
+            done = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=WORKSPACE, capture_output=True, text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
 
 
 # Pictures waiting to be encoded. Kept short so the video never lags behind.
