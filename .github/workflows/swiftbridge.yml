@@ -136,6 +136,9 @@ jobs:
           sleep 8
           mkdir -p out
           xcrun simctl io "$SIM_UDID" screenshot out/screenshot.png
+          # A smaller copy as well, which is the one handed to an AI agent.
+          sips -s format jpeg -s formatOptions 70 -Z 1400 out/screenshot.png \
+            --out out/screenshot.jpg > /dev/null 2>&1 || true
           ditto -c -k --keepParent "$APP_PATH" "out/$(basename "$APP_PATH").zip"
           jq -n \
             --arg device "$SIM_NAME" \
