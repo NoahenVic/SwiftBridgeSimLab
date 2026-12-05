@@ -34,7 +34,7 @@ struct ContentView: View {
                     }
                 }
 
-                Text("SimLab 19")
+                Text("SimLab 20")
                     .font(.largeTitle.bold())
 
                 Text("Written on Windows.\nBuilt on a Mac in the cloud.")
