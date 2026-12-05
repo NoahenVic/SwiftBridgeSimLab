@@ -1,0 +1,13 @@
+# SwiftBridge project configuration.
+
+[app]
+name = "Skyline"
+# Xcode scheme to build. It is defined in project.yml.
+scheme = "Skyline"
+
+[build]
+# GitHub Actions runner label. Use your own label for a self-hosted Mac.
+runner = "macos-latest"
+# Simulator to launch on, for example "iPhone 16 Pro".
+# Leave empty to use the newest iPhone available on the runner.
+device = ""
