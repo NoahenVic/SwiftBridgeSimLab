@@ -348,6 +348,81 @@ func screenElements() -> [String: Any]? {
     return ["elements": found, "cut": cut]
 }
 
+// PROBE-BEGIN
+func probeLine(_ element: AXUIElement) -> String {
+    let v = axValues(element, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize"])
+    var box = "-"
+    if let frame = axFrame(v[5], v[6]) {
+        box = String(Int(frame.minX)) + "," + String(Int(frame.minY)) + "," + String(Int(frame.width)) + "," + String(Int(frame.height))
+    }
+    var counts = ""
+    for name in ["AXChildren", "AXVisibleChildren", "AXChildrenInNavigationOrder", "AXContents"] {
+        let listed: [AXUIElement] = (axValue(element, name) as? [AXUIElement]) ?? []
+        counts += " " + name + "=" + String(listed.count)
+    }
+    var names: CFArray?
+    AXUIElementCopyAttributeNames(element, &names)
+    let all: [String] = (names as? [String]) ?? []
+    let line = axText(v[0]) + "/" + axText(v[1]) + " t=" + String(axText(v[2]).prefix(40))
+        + " d=" + String(axText(v[3]).prefix(40)) + " v=" + String(axText(v[4]).prefix(40))
+        + " box=" + box + counts + " names=" + all.joined(separator: ",")
+    return String(line.prefix(700))
+}
+
+func probeHit(_ app: AXUIElement, _ x: CGFloat, _ y: CGFloat) -> String {
+    let at = "hit " + String(Int(x)) + "," + String(Int(y)) + ": "
+    var hit: AXUIElement?
+    let error = AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &hit)
+    guard error == .success, let element = hit else { return at + "error " + String(error.rawValue) }
+    var chain: [String] = []
+    var current: AXUIElement? = element
+    var steps = 0
+    while let now = current, steps < 12 {
+        let v = axValues(now, ["AXRole", "AXSubrole", "AXDescription", "AXTitle"])
+        chain.append(axText(v[0]) + "/" + axText(v[1]) + "'" + String(axText(v[2]).prefix(30)) + String(axText(v[3]).prefix(30)) + "'")
+        current = nil
+        if let parent = axValue(now, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID() {
+            current = (parent as! AXUIElement)
+        }
+        steps += 1
+    }
+    return at + probeLine(element) + " chain=" + chain.joined(separator: " < ")
+}
+
+func probe() {
+    guard let window = deviceWindow() else {
+        print("no window")
+        return
+    }
+    let app = AXUIElementCreateApplication(window.process)
+    AXUIElementSetMessagingTimeout(app, 3)
+    let windows: [AXUIElement] = (axValue(app, "AXWindows") as? [AXUIElement]) ?? []
+    var count = 0
+    func dump(_ element: AXUIElement, _ depth: Int) {
+        if count > 300 || depth > 30 { return }
+        count += 1
+        print("tree " + String(depth) + " " + probeLine(element))
+        let kids: [AXUIElement] = (axValue(element, "AXChildren") as? [AXUIElement]) ?? []
+        for kid in kids {
+            dump(kid, depth + 1)
+        }
+    }
+    for one in windows {
+        dump(one, 0)
+    }
+    // The device's screen inside the window, as the first session had it.
+    let left = window.frame.minX + 27
+    let top = window.frame.minY + 80
+    let rows: [CGFloat] = [0.03, 0.08, 0.13, 0.18, 0.5, 0.9, 0.935, 0.96]
+    let columns: [CGFloat] = [0.1, 0.3, 0.5, 0.7, 0.9]
+    for row in rows {
+        for column in columns {
+            print(probeHit(app, left + 402 * column, top + 874 * row))
+        }
+    }
+}
+// PROBE-END
+
 // MARK: - Commands
 
 let arguments = CommandLine.arguments
@@ -384,6 +459,8 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
+case "probe":
+    probe()
 case "elements":
     guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),

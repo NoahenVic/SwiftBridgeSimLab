@@ -203,6 +203,9 @@ jobs:
             "$HELPER" display 1600 1200 || echo "The display keeps its own size"
             # The Dock would sit over the bottom of the window.
             defaults write com.apple.dock autohide -bool true || true
+            # So would the dialog macOS shows when a program quits
+            # unexpectedly, which the simulator's own apps sometimes do.
+            defaults write com.apple.CrashReporter DialogType none || true
             killall Dock > /dev/null 2>&1 || true
             open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID" || true
             for attempt in $(seq 1 90); do
@@ -409,5 +412,6 @@ jobs:
         run: |
           echo "--- agent"; cat "$RUNNER_TEMP/agent.log" 2>/dev/null || true
           echo "--- helper"; tail -n 5 "$RUNNER_TEMP/helper.log" 2>/dev/null || true
+          echo "--- PROBE crashes"; date; ls -lT ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -n 30 || true
           echo "--- tools"; tail -n 5 "$RUNNER_TEMP/tools.log" 2>/dev/null || true
           echo "--- tunnel"; tail -n 20 "$RUNNER_TEMP/tunnel.log" 2>/dev/null | sed -E 's#https://[a-z0-9-]*\.trycloudflare\.com#https://<hidden>.trycloudflare.com#g' || true

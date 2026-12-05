@@ -603,10 +603,15 @@ class Window:
         """Asks once what is on the screen, when the session opens. The
         device describes its screen only after somebody has asked for it, so
         the first answer is empty; this makes that one nobody's."""
-        try:
-            self.elements()
-        except Exception as error:
-            log(f"the screen's elements could not be read: {error}")
+        # PROBE: keep asking until something is there, to time the waking.
+        for attempt in range(60):
+            try:
+                if self.elements()["elements"]:
+                    log(f"PROBE awake after {attempt + 1} tries")
+                    return
+            except Exception as error:
+                log(f"the screen's elements could not be read: {error}")
+            time.sleep(3)
 
     def read_window(self):
         """Everything macOS accessibility says is in the Simulator's window,
@@ -630,8 +635,18 @@ class Window:
                 time.sleep(1.5)
             seen = self.read_window()
             screen, inside = device_part(seen["elements"])
+            log(f"elements: {len(inside)} on the screen")
             if inside:
                 break
+        # PROBE: the helper's detailed look, into the log.
+        if threading.current_thread().name.startswith("Thread-") and getattr(self, "probes", 0) < 12 and inside:
+            self.probes = getattr(self, "probes", 0) + 1
+            try:
+                looked = subprocess.run([HELPER, "probe"], capture_output=True, timeout=90)
+                for line in looked.stdout.decode("utf-8", "replace").splitlines()[:400]:
+                    log("PROBE " + line[:700])
+            except Exception as error:
+                log(f"PROBE failed: {error}")
 
         across, down = max(self.width - 1, 1), max(self.height - 1, 1)
 
