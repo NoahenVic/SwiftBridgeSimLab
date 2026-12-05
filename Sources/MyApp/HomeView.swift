@@ -69,9 +69,7 @@ struct HomeView: View {
                 }
             }
             .onAppear {
-                withAnimation(.easeOut(duration: 1.1).delay(0.2)) {
-                    goal = 0.72
-                }
+                goal = 0.72
             }
         }
     }
@@ -96,6 +94,9 @@ struct HomeView: View {
                     .trim(from: 0, to: goal)
                     .stroke(.white, style: StrokeStyle(lineWidth: 10, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+                    // Only the ring is animated. Animating the whole screen
+                    // here would also move the glass while it first appears.
+                    .animation(.easeOut(duration: 1.1), value: goal)
                 Text("\(Int((goal * 100).rounded()))%")
                     .font(.headline)
                     .monospacedDigit()

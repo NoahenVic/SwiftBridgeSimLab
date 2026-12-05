@@ -8,7 +8,7 @@ struct ContentView: View {
         ZStack {
             if session.isSignedIn {
                 MainView()
-                    .transition(.opacity.combined(with: .scale(scale: 1.04)))
+                    .transition(.opacity)
             } else {
                 LoginView()
                     .transition(.opacity)
