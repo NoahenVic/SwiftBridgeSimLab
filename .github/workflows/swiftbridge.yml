@@ -77,6 +77,18 @@ jobs:
           IFS=$'\t' read -r UDID NAME RUNTIME <<< "$PICK"
           RUNTIME=$(echo "$RUNTIME" | sed -E 's/.*SimRuntime\.//; s/-/ /; s/-/./g')
           echo "Using $NAME ($RUNTIME)"
+
+          # Which simulators this Mac has, newest iOS first, for the CLI to
+          # offer as a choice next time.
+          NAMES='
+            [ .devices | to_entries
+              | map(select(.key | test("SimRuntime\\.iOS-")))
+              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
+              | .[] | .value[] | select(.isAvailable) | .name ]
+            | reduce .[] as $name ([]; if index($name) then . else . + [$name] end)
+          '
+          xcrun simctl list devices available -j | jq -c "$NAMES" > "$RUNNER_TEMP/simulators.json" \
+            || echo "[]" > "$RUNNER_TEMP/simulators.json"
           {
             echo "SIM_UDID=$UDID"
             echo "SIM_NAME=$NAME"
@@ -129,7 +141,8 @@ jobs:
             --arg device "$SIM_NAME" \
             --arg runtime "$SIM_RUNTIME" \
             --arg xcode "$(xcodebuild -version | head -n 1)" \
-            '{device: $device, runtime: $runtime, xcode: $xcode}' > out/build.json
+            --slurpfile simulators "$RUNNER_TEMP/simulators.json" \
+            '{device: $device, runtime: $runtime, xcode: $xcode, simulators: ($simulators[0] // [])}' > out/build.json
 
       - name: Upload results
         uses: actions/upload-artifact@v4
