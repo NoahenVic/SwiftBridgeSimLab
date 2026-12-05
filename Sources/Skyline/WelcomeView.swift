@@ -70,7 +70,7 @@ struct WelcomeView: View {
                         .disabled(working)
                         .padding(.top, 4)
 
-                        Text("Type anything. Nothing is checked.")
+                        Text("Type anything at all. Nothing is checked.")
                             .font(.footnote)
                             .opacity(0.8)
                     }
