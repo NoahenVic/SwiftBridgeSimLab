@@ -253,6 +253,10 @@ jobs:
               UNTIL=$(( $(date +%s) + 150 ))
               while [ "$(date +%s)" -lt "$UNTIL" ]; do
                 if "$HELPER" describing; then
+                  # The app that was running when the device began was seen
+                  # to describe one field of its first screen and nothing
+                  # else. Started afresh, it describes all of it.
+                  xcrun simctl launch --terminate-running-process "$SIM_UDID" "$APP_BUNDLE_ID" > /dev/null 2>&1 || true
                   echo "The device describes its screen"
                   break
                 fi
