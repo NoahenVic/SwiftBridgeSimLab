@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [tuned, control]
+        mode: [one, two, three]
     env:
       MODE: ${{ matrix.mode }}
     steps:

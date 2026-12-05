@@ -183,46 +183,24 @@ def sim(command, timeout=60):
     return run(f'xcrun simctl spawn "{UDID}" {command}', timeout=timeout)
 
 
-MODE = os.environ.get("MODE", "tuned")
-
-
 def state():
-    swap = run("sysctl -n vm.swapusage").strip()
     pressure = run("memory_pressure 2>/dev/null | tail -n 1").strip()
-    return f"{run('uptime').strip().split('load averages:')[-1].strip()} | swap {swap} | {pressure}"
+    return f"{run('uptime').strip().split('load averages:')[-1].strip()} | {pressure}"
 
 
-def twice(label, rate=60):
-    for turn in (1, 2):
-        measure(f"{label}-{turn}", rate=rate)
-    print(f"   after {label}: load {state()}", flush=True)
-
-
-print("mode:", MODE, "| cores", run("sysctl -n hw.ncpu").strip(), "| load", state(), flush=True)
+print("cores", run("sysctl -n hw.ncpu").strip(), "| load", state(), flush=True)
 print("window:", window(), flush=True)
 
 # Once without measuring, so the simulator has done each animation before.
 animate(8, window())
 
-twice("1-as-it-is")
-if MODE == "control":
-    for step in ("2", "3", "4", "5"):
-        time.sleep(6)
-        twice(f"{step}-still-as-it-is")
-    sys.exit(0)
-
-print("stop apsd:", sim("launchctl bootout system/com.apple.apsd 2>&1").strip()[:100] or "no complaint", flush=True)
-time.sleep(5)
-print("apsd still running:", bool(pids("RuntimeRoot.*/apsd")), flush=True)
-twice("2-push-service-stopped")
-
-boost(True)
-BOOSTED = True
-twice("3-and-display-path-first")
-
-print("live log stream off:", sim("log config --mode 'stream:default' 2>&1").strip()[:160] or "no complaint", flush=True)
-print("log settings now:", sim("log config --status 2>&1").strip(), flush=True)
-time.sleep(5)
-twice("4-and-no-live-log-stream")
-
-twice("5-and-recorded-at-30", rate=30)
+for turn in (1, 2, 3):
+    BOOSTED = False
+    boost(False)
+    time.sleep(2)
+    measure(f"{turn}-plain")
+    boost(True)
+    BOOSTED = True
+    time.sleep(2)
+    measure(f"{turn}-display-first")
+    print(f"   load {state()}", flush=True)
