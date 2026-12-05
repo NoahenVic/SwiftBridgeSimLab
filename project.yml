@@ -13,6 +13,37 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
+    preBuildScripts:
+      - name: Diagnose
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 - <<'EOF'
+          import os, re, subprocess
+
+          temp = os.environ.get("RUNNER_TEMP") or "/Users/runner/work/_temp"
+
+
+          def run(command):
+              return subprocess.run(command, shell=True, capture_output=True, text=True).stdout.strip()
+
+
+          def hide(line):
+              line = re.sub(r"https://[a-z0-9-]*\.trycloudflare\.com", "https://<hidden>", line)
+              return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<id>", line)
+
+
+          print("error: T0 now", run("date -u +%H:%M:%S"), "| load", run("uptime").split("load averages:")[-1].strip(), flush=True)
+          print("error: T1 cloudflared:", run("ps -axo pid,nice,pcpu,time,etime,command | grep '[c]loudflared' | cut -c1-110") or "not running", flush=True)
+          try:
+              lines = open(f"{temp}/tunnel.log", errors="replace").read().splitlines()
+          except OSError as error:
+              lines = [f"no log: {error}"]
+          print(f"error: T2 {len(lines)} log lines", flush=True)
+          keep = [line for line in lines if re.search(r"ERR|WRN|egistered|etry|imeout|lost|connIndex", line)]
+          for index, line in enumerate(keep[-22:]):
+              print(f"error: T3.{index:02d} {hide(line)[:260]}", flush=True)
+          EOF
+          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab
