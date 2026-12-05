@@ -197,10 +197,15 @@ animate(8, window())
 for turn in (1, 2, 3):
     BOOSTED = False
     boost(False)
-    time.sleep(2)
+    run("pkill -CONT -f 'RuntimeRoot.*/apsd'")
+    time.sleep(6)
     measure(f"{turn}-plain")
+    # Held still, the push service does and logs nothing, as if it were stopped.
+    run("pkill -STOP -f 'RuntimeRoot.*/apsd'")
+    time.sleep(6)
+    measure(f"{turn}-push-service-still")
     boost(True)
     BOOSTED = True
     time.sleep(2)
-    measure(f"{turn}-display-first")
+    measure(f"{turn}-push-service-still-and-display-first")
     print(f"   load {state()}", flush=True)
