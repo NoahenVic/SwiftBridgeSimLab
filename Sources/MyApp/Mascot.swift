@@ -141,16 +141,31 @@ struct Mascot: Equatable {
             pose.glow = pose.progress
         } else if working {
             pose.flow = (clock / 1.3).truncatingRemainder(dividingBy: 1)
-        } else {
+        } else if let turn = Mascot.shimmer(at: now) {
             // At rest, a highlight runs up the trail every few seconds.
-            let turn = clock.truncatingRemainder(dividingBy: 3.4)
-            if turn < 1.3 {
-                pose.glow = -0.2 + 1.4 * turn / 1.3
-            }
+            pose.glow = -0.2 + 1.4 * turn
         }
         // A slow breath lifts and lowers the tip by a dot.
         pose.bob = pose.droop > 0 ? 0 : sin(clock * 2 * .pi / 4)
         return pose
+    }
+
+    /// How far the resting highlight has run up the trail (0 to 1), or
+    /// nothing between runs. A run starts on a half second, which is when
+    /// the picture is looked at while the mascot rests.
+    fileprivate static func shimmer(at now: Date) -> Double? {
+        let turn = now.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 6.5)
+        return turn < 1.5 ? turn / 1.5 : nil
+    }
+
+    /// Whether the picture is changing quickly right now. A resting mascot
+    /// only breathes and watches the clouds go by.
+    fileprivate func isLively(at now: Date) -> Bool {
+        if now.timeIntervalSince(arrived) < 2.2 { return true }
+        if let left { return now.timeIntervalSince(left) < 1.3 }
+        return working
+            || now.timeIntervalSince(changed) < 3.6
+            || Mascot.shimmer(at: now) != nil
     }
 
     /// The colours on screen now, which chase the mood's own.
@@ -184,13 +199,26 @@ struct MascotView: View {
     var clouds = true
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            Canvas { context, size in
-                Painter(mascot: mascot, clouds: clouds).paint(&context, size: size, now: timeline.date)
+        // The picture is drawn often only while it changes quickly. At rest
+        // it is drawn twice a second, on the half second, which keeps the
+        // app light on a simulator that has no graphics card to draw with.
+        TimelineView(.periodic(from: Date(timeIntervalSinceReferenceDate: 0), by: 0.5)) { tick in
+            if mascot.isLively(at: tick.date) {
+                TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { frame in
+                    picture(at: frame.date)
+                }
+            } else {
+                picture(at: tick.date)
             }
         }
         .aspectRatio(CGFloat(Painter.across) / CGFloat(Painter.down), contentMode: .fit)
         .accessibilityLabel("The SwiftBridge mascot, \(mascot.mood.title.lowercased())")
+    }
+
+    private func picture(at now: Date) -> some View {
+        Canvas { context, size in
+            Painter(mascot: mascot, clouds: clouds).paint(&context, size: size, now: now)
+        }
     }
 }
 

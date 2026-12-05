@@ -15,23 +15,25 @@ struct Sky: View {
                 endPoint: .bottom
             )
             // Soft clouds, as in the icon.
-            Ellipse()
-                .fill(.white.opacity(0.22))
-                .frame(width: 320, height: 90)
-                .blur(radius: 42)
-                .offset(x: -120, y: -260)
-            Ellipse()
-                .fill(.white.opacity(0.16))
-                .frame(width: 260, height: 80)
-                .blur(radius: 46)
-                .offset(x: 150, y: 40)
-            Ellipse()
-                .fill(.white.opacity(0.26))
-                .frame(width: 380, height: 120)
-                .blur(radius: 52)
-                .offset(x: 30, y: 370)
+            cloud(width: 460, height: 170, opacity: 0.30).offset(x: -120, y: -260)
+            cloud(width: 400, height: 150, opacity: 0.22).offset(x: 150, y: 40)
+            cloud(width: 540, height: 220, opacity: 0.34).offset(x: 30, y: 370)
         }
         .ignoresSafeArea()
+    }
+
+    /// A cloud as a gradient that fades out, not as a blurred shape: a blur
+    /// is redrawn whenever something near it moves, and costs far more.
+    private func cloud(width: CGFloat, height: CGFloat, opacity: Double) -> some View {
+        Circle()
+            .fill(RadialGradient(
+                colors: [.white.opacity(opacity), .white.opacity(0)],
+                center: .center,
+                startRadius: 0,
+                endRadius: width / 2
+            ))
+            .frame(width: width, height: width)
+            .scaleEffect(x: 1, y: height / width)
     }
 }
 
@@ -131,12 +133,18 @@ struct Terminal<Content: View>: View {
                 .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.terminal, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(
+            // The shadow belongs to the window's back alone. On the whole
+            // window it would be worked out again for every frame of what
+            // moves inside.
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(Color.terminal)
+                .shadow(color: .black.opacity(0.25), radius: 18, y: 10)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(.white.opacity(0.14))
         )
-        .shadow(color: .black.opacity(0.25), radius: 18, y: 10)
     }
 }
 
