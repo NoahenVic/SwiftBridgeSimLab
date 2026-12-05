@@ -23,7 +23,7 @@ struct LoginView: View {
                         .font(.system(size: 60, weight: .bold))
                         .padding(22)
                         .glass(cornerRadius: 30)
-                    Text("Welcome, agent")
+                    Text("Welcome back")
                         .font(.largeTitle.bold())
                     Text("Type anything. Nothing is checked.")
                         .font(.subheadline)
