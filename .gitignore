@@ -1,0 +1,9 @@
+# SwiftBridge build results
+.swiftbridge/
+
+# Xcode (the project is generated from project.yml on the runner)
+*.xcodeproj
+build/
+DerivedData/
+xcuserdata/
+.DS_Store
