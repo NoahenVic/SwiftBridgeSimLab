@@ -223,6 +223,10 @@ func perform(_ line: String) -> Bool {
 
 // MARK: - What is on the screen
 
+/// What macOS calls the part of the Simulator's window that is the device's
+/// screen. Everything the app shows lies inside it.
+let deviceScreen = "iOSContentGroup"
+
 /// One attribute of an accessibility element, or nothing when it has none.
 func axValue(_ element: AXUIElement, _ name: String) -> AnyObject? {
     var value: CFTypeRef?
@@ -311,16 +315,106 @@ func screenElements() -> [String: Any]? {
     let deadline = Date().addingTimeInterval(10)
     var found: [[String: Any]] = []
     var cut = false
+    // What is listed so far, by what it is and where, so that an element
+    // that is met a second time is listed once.
+    var listed = Set<String>()
+    // The device's screen, once it has been met.
+    var screen = CGRect.null
 
-    func walk(_ element: AXUIElement, _ depth: Int) {
+    func mark(_ values: [AnyObject?], _ frame: CGRect?) -> String {
+        var place = "-"
+        if let frame = frame {
+            place = String(Int(frame.minX)) + "," + String(Int(frame.minY)) + ","
+                + String(Int(frame.width)) + "," + String(Int(frame.height))
+        }
+        return [axText(values[0]), axText(values[1]), axText(values[3]), axText(values[4]),
+                axText(values[5]), place].joined(separator: "|")
+    }
+
+    /// What lies in `area` and is not listed yet, found by asking at one
+    /// place after another what is there. A place inside something that was
+    /// already found is skipped.
+    func search(_ area: CGRect) -> [AXUIElement] {
+        let asking = [
+            "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
+            "AXPosition", "AXSize",
+        ]
+        let across: CGFloat = 22
+        let down: CGFloat = 16
+        var met: [AXUIElement] = []
+        var seen = Set<String>()
+        var covered: [CGRect] = []
+        var asked = 0
+        var y = area.minY + down / 2
+        while y < area.maxY {
+            var x = area.minX + across / 2
+            while x < area.maxX {
+                let place = CGPoint(x: x, y: y)
+                x += across
+                if covered.contains(where: { $0.contains(place) }) { continue }
+                if asked >= 240 || Date() > deadline {
+                    cut = true
+                    return met
+                }
+                asked += 1
+                var hit: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(app, Float(place.x), Float(place.y), &hit) == .success,
+                      let first = hit
+                else { continue }
+                let values = axValues(first, asking)
+                let frame = axFrame(values[6], values[7])
+                let known = mark(values, frame)
+                // Smaller than the area, it need not be asked about again.
+                // The group itself, or one around it, lies at every place.
+                var within = false
+                if let frame = frame, frame.width * frame.height < area.width * area.height {
+                    within = true
+                    covered.append(frame)
+                }
+                if !within || listed.contains(known) || seen.contains(known) { continue }
+                seen.insert(known)
+                met.append(first)
+
+                // The group it lies in does name its children when it is
+                // reached from one of them, so the others come with it.
+                guard let parent = axValue(first, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID()
+                else { continue }
+                let around = axValues(parent as! AXUIElement, ["AXSubrole", "AXChildren"])
+                if axText(around[0]) == deviceScreen { continue }
+                let family: [AXUIElement] = (around[1] as? [AXUIElement]) ?? []
+                for member in family {
+                    let values = axValues(member, asking)
+                    let frame = axFrame(values[6], values[7])
+                    let known = mark(values, frame)
+                    if listed.contains(known) || seen.contains(known) { continue }
+                    seen.insert(known)
+                    if let frame = frame { covered.append(frame) }
+                    met.append(member)
+                }
+            }
+            y += down
+        }
+        return met
+    }
+
+    /// Lists an element and what lies in it.
+    func walk(_ element: AXUIElement, _ depth: Int, _ onDevice: Bool) {
         if found.count >= 800 || depth > 60 || Date() > deadline {
             cut = true
             return
         }
         let values = axValues(element, names)
+        let frame = axFrame(values[8], values[9])
+        let known = mark(values, frame)
+        if listed.contains(known) { return }
+        listed.insert(known)
+
+        let role = axText(values[0])
+        let isScreen = axText(values[1]) == deviceScreen
+        if isScreen, let frame = frame { screen = frame }
         var entry: [String: Any] = [
             "depth": depth,
-            "role": axText(values[0]),
+            "role": role,
             "subrole": axText(values[1]),
             "kind": axText(values[2]),
             "title": axText(values[3]),
@@ -329,7 +423,7 @@ func screenElements() -> [String: Any]? {
             "help": axText(values[6]),
             "id": axText(values[7]),
         ]
-        if let frame = axFrame(values[8], values[9]) {
+        if let frame = frame {
             entry["x"] = Double(frame.minX)
             entry["y"] = Double(frame.minY)
             entry["width"] = Double(frame.width)
@@ -339,89 +433,26 @@ func screenElements() -> [String: Any]? {
         if let focused = axFlag(values[11]) { entry["focused"] = focused }
         if let selected = axFlag(values[12]) { entry["selected"] = selected }
         found.append(entry)
-        let children: [AXUIElement] = (values[13] as? [AXUIElement]) ?? []
+
+        var children: [AXUIElement] = (values[13] as? [AXUIElement]) ?? []
+        // On the device, a group inside a group names no children when it
+        // is asked for them: a tab bar comes without its tabs, a navigation
+        // bar without its title and buttons. They are there, and are found
+        // by asking what lies at each place in the group.
+        if onDevice, role == "AXGroup", children.isEmpty, let frame = frame {
+            let area = frame.intersection(screen)
+            if !area.isNull, area.width >= 20, area.height >= 20 {
+                children = search(area)
+            }
+        }
         for child in children {
-            walk(child, depth + 1)
+            walk(child, depth + 1, onDevice || isScreen)
         }
     }
-    walk(root, 0)
+
+    walk(root, 0, false)
     return ["elements": found, "cut": cut]
 }
-
-// PROBE-BEGIN
-func probeLine(_ element: AXUIElement) -> String {
-    let v = axValues(element, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize"])
-    var box = "-"
-    if let frame = axFrame(v[5], v[6]) {
-        box = String(Int(frame.minX)) + "," + String(Int(frame.minY)) + "," + String(Int(frame.width)) + "," + String(Int(frame.height))
-    }
-    var counts = ""
-    for name in ["AXChildren", "AXVisibleChildren", "AXChildrenInNavigationOrder", "AXContents"] {
-        let listed: [AXUIElement] = (axValue(element, name) as? [AXUIElement]) ?? []
-        counts += " " + name + "=" + String(listed.count)
-    }
-    var names: CFArray?
-    AXUIElementCopyAttributeNames(element, &names)
-    let all: [String] = (names as? [String]) ?? []
-    let line = axText(v[0]) + "/" + axText(v[1]) + " t=" + String(axText(v[2]).prefix(40))
-        + " d=" + String(axText(v[3]).prefix(40)) + " v=" + String(axText(v[4]).prefix(40))
-        + " box=" + box + counts + " names=" + all.joined(separator: ",")
-    return String(line.prefix(700))
-}
-
-func probeHit(_ app: AXUIElement, _ x: CGFloat, _ y: CGFloat) -> String {
-    let at = "hit " + String(Int(x)) + "," + String(Int(y)) + ": "
-    var hit: AXUIElement?
-    let error = AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &hit)
-    guard error == .success, let element = hit else { return at + "error " + String(error.rawValue) }
-    var chain: [String] = []
-    var current: AXUIElement? = element
-    var steps = 0
-    while let now = current, steps < 12 {
-        let v = axValues(now, ["AXRole", "AXSubrole", "AXDescription", "AXTitle"])
-        chain.append(axText(v[0]) + "/" + axText(v[1]) + "'" + String(axText(v[2]).prefix(30)) + String(axText(v[3]).prefix(30)) + "'")
-        current = nil
-        if let parent = axValue(now, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID() {
-            current = (parent as! AXUIElement)
-        }
-        steps += 1
-    }
-    return at + probeLine(element) + " chain=" + chain.joined(separator: " < ")
-}
-
-func probe() {
-    guard let window = deviceWindow() else {
-        print("no window")
-        return
-    }
-    let app = AXUIElementCreateApplication(window.process)
-    AXUIElementSetMessagingTimeout(app, 3)
-    let windows: [AXUIElement] = (axValue(app, "AXWindows") as? [AXUIElement]) ?? []
-    var count = 0
-    func dump(_ element: AXUIElement, _ depth: Int) {
-        if count > 300 || depth > 30 { return }
-        count += 1
-        print("tree " + String(depth) + " " + probeLine(element))
-        let kids: [AXUIElement] = (axValue(element, "AXChildren") as? [AXUIElement]) ?? []
-        for kid in kids {
-            dump(kid, depth + 1)
-        }
-    }
-    for one in windows {
-        dump(one, 0)
-    }
-    // The device's screen inside the window, as the first session had it.
-    let left = window.frame.minX + 27
-    let top = window.frame.minY + 80
-    let rows: [CGFloat] = [0.03, 0.08, 0.13, 0.18, 0.5, 0.9, 0.935, 0.96]
-    let columns: [CGFloat] = [0.1, 0.3, 0.5, 0.7, 0.9]
-    for row in rows {
-        for column in columns {
-            print(probeHit(app, left + 402 * column, top + 874 * row))
-        }
-    }
-}
-// PROBE-END
 
 // MARK: - Commands
 
@@ -459,8 +490,6 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
-case "probe":
-    probe()
 case "elements":
     guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),

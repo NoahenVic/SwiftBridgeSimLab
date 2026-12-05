@@ -412,6 +412,5 @@ jobs:
         run: |
           echo "--- agent"; cat "$RUNNER_TEMP/agent.log" 2>/dev/null || true
           echo "--- helper"; tail -n 5 "$RUNNER_TEMP/helper.log" 2>/dev/null || true
-          echo "--- PROBE crashes"; date; ls -lT ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -n 30 || true
           echo "--- tools"; tail -n 5 "$RUNNER_TEMP/tools.log" 2>/dev/null || true
           echo "--- tunnel"; tail -n 20 "$RUNNER_TEMP/tunnel.log" 2>/dev/null | sed -E 's#https://[a-z0-9-]*\.trycloudflare\.com#https://<hidden>.trycloudflare.com#g' || true

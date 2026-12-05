@@ -94,6 +94,10 @@ QUIET = 0.02
 # name or a value in it may be.
 MAX_ELEMENTS = 250
 MAX_NAME = 200
+# The longest an answer about the screen's elements waits for a device that
+# has not described its screen yet. The CLI gives up on a call after 25
+# seconds, and one reading can take 7.
+ELEMENTS_WAIT = 14
 # Kinds of element that are worth listing even without a name, because they
 # can be touched.
 TOUCHED = {
@@ -109,13 +113,13 @@ HOLDERS = {
     "tab bar", "navigation bar", "toolbar", "unknown",
 }
 # What macOS calls an element more exactly than by its role.
-SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle"}
+SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle", "AXTabButton"}
 # What macOS calls the part of the Simulator's window that is the device's
 # screen. Everything the app shows lies inside it.
 DEVICE_SCREEN = "iOSContentGroup"
 # Kinds that go by a plainer name. The last two are what an element is
 # called that the app describes itself, such as a drawing with a label.
-KINDS = {"static text": "text", "generic element": "element", "other": "element"}
+KINDS = {"static text": "text", "generic element": "element", "other": "element", "tab button": "tab"}
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # The start of a unit inside an H.264 stream, with the byte that says its kind.
@@ -482,6 +486,9 @@ class Window:
         self.pressed_at = 0.0
         # One reading of the screen's elements at a time.
         self.reading = threading.Lock()
+        # Whether the device has described its screen yet. It starts doing
+        # so only once somebody asks, and the first answers are empty.
+        self.described = False
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -510,7 +517,6 @@ class Window:
     def run(self):
         threading.Thread(target=self.record_forever, daemon=True).start()
         threading.Thread(target=self.take_pictures, daemon=True).start()
-        threading.Thread(target=self.wake_elements, daemon=True).start()
 
     # Seeing
 
@@ -599,20 +605,6 @@ class Window:
 
     # Reading
 
-    def wake_elements(self):
-        """Asks once what is on the screen, when the session opens. The
-        device describes its screen only after somebody has asked for it, so
-        the first answer is empty; this makes that one nobody's."""
-        # PROBE: keep asking until something is there, to time the waking.
-        for attempt in range(60):
-            try:
-                if self.elements()["elements"]:
-                    log(f"PROBE awake after {attempt + 1} tries")
-                    return
-            except Exception as error:
-                log(f"the screen's elements could not be read: {error}")
-            time.sleep(3)
-
     def read_window(self):
         """Everything macOS accessibility says is in the Simulator's window,
         in the order it is met, each with how deep it lies."""
@@ -628,25 +620,19 @@ class Window:
 
         The Simulator passes the device's accessibility on to the Mac, so the
         helper reads it from the Simulator's window like any Mac app's."""
-        for attempt in range(3):
-            if attempt:
-                # Nothing at all usually means the device is still waking
-                # its accessibility, or the app is between two screens.
-                time.sleep(1.5)
+        # An empty screen is asked about again. Between two screens of the
+        # app that is over in a moment. Before the device has ever described
+        # its screen it was measured at 9 seconds, and can be more.
+        until = time.time() + (5 if self.described else ELEMENTS_WAIT)
+        while True:
             seen = self.read_window()
             screen, inside = device_part(seen["elements"])
-            log(f"elements: {len(inside)} on the screen")
-            if inside:
+            if inside or time.time() >= until:
                 break
-        # PROBE: the helper's detailed look, into the log.
-        if threading.current_thread().name.startswith("Thread-") and getattr(self, "probes", 0) < 12 and inside:
-            self.probes = getattr(self, "probes", 0) + 1
-            try:
-                looked = subprocess.run([HELPER, "probe"], capture_output=True, timeout=90)
-                for line in looked.stdout.decode("utf-8", "replace").splitlines()[:400]:
-                    log("PROBE " + line[:700])
-            except Exception as error:
-                log(f"PROBE failed: {error}")
+            time.sleep(1.5)
+        if inside and not self.described:
+            self.described = True
+            log("the device describes its screen")
 
         across, down = max(self.width - 1, 1), max(self.height - 1, 1)
 
@@ -662,12 +648,16 @@ class Window:
         for element in inside:
             if "x" not in element:
                 continue
+            kind = kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"])
+            value, selected = element["value"], element.get("selected") is True
+            if kind == "tab":
+                # A tab says whether it is the open one as a 1 or a 0.
+                value, selected = "", selected or value == "1"
             entry = listing(
-                kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"]),
-                element["label"] or element["title"], element["value"],
+                kind, element["label"] or element["title"], value,
                 placed(element), (left, top, left + width, top + height),
                 disabled=element.get("enabled") is False,
-                selected=element.get("selected") is True,
+                selected=selected,
                 focused=element.get("focused") is True,
             )
             if entry:
