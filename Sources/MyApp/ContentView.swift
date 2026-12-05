@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The app's root: the sign-in screen, or the tabs once someone is in.
+/// The app's root: the welcome screen, or the tabs once someone is in.
 struct ContentView: View {
     @StateObject private var session = Session()
 
@@ -10,26 +10,28 @@ struct ContentView: View {
                 MainView()
                     .transition(.opacity)
             } else {
-                LoginView()
+                WelcomeView()
                     .transition(.opacity)
             }
         }
         .environmentObject(session)
         .preferredColorScheme(.dark)
-        .tint(Color(red: 1.0, green: 0.62, blue: 0.30))
+        .tint(.white)
     }
 }
 
-/// The three tabs. On iOS 26 the tab bar is Liquid Glass by itself.
+/// The four tabs. On iOS 26 the tab bar is Liquid Glass by itself.
 struct MainView: View {
     var body: some View {
         TabView {
-            HomeView()
-                .tabItem { Label("Home", systemImage: "house.fill") }
-            ExploreView()
-                .tabItem { Label("Explore", systemImage: "square.grid.2x2.fill") }
-            ProfileView()
-                .tabItem { Label("Profile", systemImage: "person.fill") }
+            TodayView()
+                .tabItem { Label("Today", systemImage: "house.fill") }
+            CommandsView()
+                .tabItem { Label("Commands", systemImage: "terminal.fill") }
+            MascotLabView()
+                .tabItem { Label("Mascot", systemImage: "wind") }
+            YouView()
+                .tabItem { Label("You", systemImage: "person.fill") }
         }
     }
 }

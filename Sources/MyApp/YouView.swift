@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The third tab: who is signed in, a few switches, and the way out.
-struct ProfileView: View {
+/// The fourth tab: who is signed in, a few switches, and the way out.
+struct YouView: View {
     @EnvironmentObject private var session: Session
     @State private var asking = false
 
@@ -16,27 +16,29 @@ struct ProfileView: View {
                             .glass(cornerRadius: 48)
                         Text(session.name ?? "Guest")
                             .font(.title2.bold())
-                        Text(session.email)
-                            .font(.subheadline)
-                            .opacity(0.8)
+                        if !session.email.isEmpty {
+                            Text(session.email)
+                                .font(.subheadline)
+                                .opacity(0.85)
+                        }
                     }
                     .padding(.top, 12)
 
                     HStack(spacing: 12) {
-                        figure(value: "\(session.favorites.count)", label: "Liked")
-                        figure(value: "12", label: "Day streak")
-                        figure(value: "\(Place.all.count)", label: "Places")
+                        figure(value: "\(session.builds.count)", label: "Builds")
+                        figure(value: "\(session.succeededCount)", label: "Succeeded")
+                        figure(value: "\(session.pinned.count)", label: "Pinned")
                     }
 
                     VStack(spacing: 0) {
                         Toggle(isOn: $session.notifications) {
-                            Label("Notifications", systemImage: "bell.badge.fill")
+                            Label("Tell me when a build ends", systemImage: "bell.badge.fill")
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                         line
-                        Toggle(isOn: $session.haptics) {
-                            Label("Haptics", systemImage: "hand.tap.fill")
+                        Toggle(isOn: $session.sounds) {
+                            Label("Sounds", systemImage: "speaker.wave.2.fill")
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
@@ -47,6 +49,27 @@ struct ProfileView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
                     }
+                    .tint(Mood.success.accent)
+                    .glass(cornerRadius: 26)
+
+                    HStack(spacing: 14) {
+                        AppMark(size: 56)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("SwiftBridge")
+                                .font(.headline)
+                            Text("Builds iOS apps from Windows, on GitHub's macOS runners. Free and open source.")
+                                .font(.footnote)
+                                .opacity(0.88)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let address = URL(string: "https://github.com/NoahenVic/SwiftBridge") {
+                                Link("github.com/NoahenVic/SwiftBridge", destination: address)
+                                    .font(.footnote.weight(.semibold))
+                                    .tint(.white)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(16)
                     .glass(cornerRadius: 26)
 
                     Button(role: .destructive) {
@@ -71,14 +94,14 @@ struct ProfileView: View {
 
                     Text("A demo app. Nothing you type leaves this phone.")
                         .font(.footnote)
-                        .opacity(0.7)
+                        .opacity(0.8)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 28)
                 .foregroundStyle(.white)
             }
-            .background(Backdrop(colors: Backdrop.night))
-            .navigationTitle("Profile")
+            .background(Sky())
+            .navigationTitle("You")
         }
     }
 
@@ -95,7 +118,7 @@ struct ProfileView: View {
                 .monospacedDigit()
             Text(label)
                 .font(.caption)
-                .opacity(0.8)
+                .opacity(0.85)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 14)

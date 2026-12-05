@@ -1,37 +1,45 @@
 import SwiftUI
 
-/// The coloured background behind every screen. Glass needs something
-/// behind it to show: flat black would make it look like a grey box.
-struct Backdrop: View {
-    var colors: [Color] = Backdrop.dusk
-
-    static let dusk = [
-        Color(red: 0.93, green: 0.36, blue: 0.30),
-        Color(red: 0.62, green: 0.26, blue: 0.80),
-        Color(red: 0.16, green: 0.20, blue: 0.62),
-    ]
-    static let night = [
-        Color(red: 0.20, green: 0.24, blue: 0.70),
-        Color(red: 0.33, green: 0.16, blue: 0.55),
-        Color(red: 0.06, green: 0.07, blue: 0.16),
-    ]
-
+/// The sky from the SwiftBridge icon, behind every screen. Glass needs
+/// something behind it to show: on flat black it would look like a grey box.
+struct Sky: View {
     var body: some View {
         ZStack {
-            LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle()
-                .fill(Color.white.opacity(0.16))
-                .frame(width: 280, height: 280)
-                .blur(radius: 70)
-                .offset(x: -130, y: -280)
-            Circle()
-                .fill(Color.orange.opacity(0.28))
-                .frame(width: 240, height: 240)
-                .blur(radius: 80)
-                .offset(x: 150, y: 250)
+            LinearGradient(
+                colors: [
+                    Color(red: 0.00, green: 0.20, blue: 0.56),
+                    Color(red: 0.00, green: 0.41, blue: 0.90),
+                    Color(red: 0.16, green: 0.60, blue: 0.98),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            // Soft clouds, as in the icon.
+            Ellipse()
+                .fill(.white.opacity(0.22))
+                .frame(width: 320, height: 90)
+                .blur(radius: 42)
+                .offset(x: -120, y: -260)
+            Ellipse()
+                .fill(.white.opacity(0.16))
+                .frame(width: 260, height: 80)
+                .blur(radius: 46)
+                .offset(x: 150, y: 40)
+            Ellipse()
+                .fill(.white.opacity(0.26))
+                .frame(width: 380, height: 120)
+                .blur(radius: 52)
+                .offset(x: 30, y: 370)
         }
         .ignoresSafeArea()
     }
+}
+
+extension Color {
+    /// The colour of a terminal window's background.
+    static let terminal = Color(red: 0.035, green: 0.055, blue: 0.115)
+    /// The deep blue of the top of the sky, for text on white.
+    static let ink = Color(red: 0.00, green: 0.22, blue: 0.58)
 }
 
 extension View {
@@ -51,13 +59,14 @@ extension View {
         }
     }
 
-    /// The button that matters most on a screen.
+    /// The button that matters most on a screen: white, like the trails in
+    /// the icon. Its label is drawn in `Color.ink`.
     @ViewBuilder
     func prominentButton() -> some View {
         if #available(iOS 26.0, *) {
-            self.buttonStyle(.glassProminent)
+            self.buttonStyle(.glassProminent).tint(.white)
         } else {
-            self.buttonStyle(.borderedProminent)
+            self.buttonStyle(.borderedProminent).tint(.white)
         }
     }
 }
@@ -95,34 +104,76 @@ struct GlassButton: View {
     }
 }
 
-/// One of the built-in places, drawn as a coloured card.
-struct PlaceCard: View {
-    let place: Place
-    var favorite = false
+/// A terminal window: where SwiftBridge lives, and so where its mascot does.
+struct Terminal<Content: View>: View {
+    var title = "swiftbridge"
+    @ViewBuilder var content: () -> Content
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            place.gradient
-            Image(systemName: place.symbol)
-                .font(.system(size: 84, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.22))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .padding(10)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(place.title).font(.headline)
-                Text(place.subtitle).font(.caption).opacity(0.85)
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                HStack(spacing: 7) {
+                    Circle().fill(Color(red: 1.00, green: 0.37, blue: 0.34))
+                    Circle().fill(Color(red: 1.00, green: 0.74, blue: 0.18))
+                    Circle().fill(Color(red: 0.16, green: 0.79, blue: 0.25))
+                    Spacer()
+                }
+                .frame(height: 11)
+                Text(title)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.white.opacity(0.45))
             }
-            .padding(14)
-            if favorite {
-                Image(systemName: "heart.fill")
-                    .font(.footnote.weight(.bold))
-                    .padding(8)
-                    .background(.black.opacity(0.25), in: Circle())
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(10)
-            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            content()
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
         }
-        .foregroundStyle(.white)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.terminal, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(.white.opacity(0.14))
+        )
+        .shadow(color: .black.opacity(0.25), radius: 18, y: 10)
+    }
+}
+
+/// One line of a terminal: a prompt and what was typed, or what came back.
+struct TerminalLine: View {
+    let text: String
+
+    private var isCommand: Bool { text.hasPrefix("$ ") }
+
+    private var tone: Color {
+        if isCommand { return .white }
+        if text.hasPrefix("✓") { return Mood.success.accent }
+        if text.hasPrefix("✗") { return Mood.failure.accent }
+        if text.hasPrefix("›") { return Mood.calm.accent }
+        return .white.opacity(0.6)
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.footnote.monospaced())
+            .fontWeight(isCommand ? .semibold : .regular)
+            .foregroundStyle(tone)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The SwiftBridge icon.
+struct AppMark: View {
+    var size: CGFloat = 72
+
+    var body: some View {
+        Image("Icon")
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
+            .shadow(color: .black.opacity(0.3), radius: size * 0.16, y: size * 0.08)
+            .accessibilityLabel("SwiftBridge")
     }
 }
