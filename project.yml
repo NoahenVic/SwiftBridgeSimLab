@@ -18,9 +18,10 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           /usr/bin/python3 - <<'EOF'
-          import os, re, subprocess
+          import os, re, subprocess, sys, time
 
           temp = os.environ.get("RUNNER_TEMP") or "/Users/runner/work/_temp"
+          HOLD = 12
 
 
           def run(command):
@@ -32,17 +33,19 @@ targets:
               return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<id>", line)
 
 
-          print("error: T0 now", run("date -u +%H:%M:%S"), "| load", run("uptime").split("load averages:")[-1].strip(), flush=True)
-          print("error: T1 cloudflared:", run("ps -axo pid,nice,pcpu,time,etime,command | grep '[c]loudflared' | cut -c1-110") or "not running", flush=True)
-          try:
-              lines = open(f"{temp}/tunnel.log", errors="replace").read().splitlines()
-          except OSError as error:
-              lines = [f"no log: {error}"]
-          print(f"error: T2 {len(lines)} log lines", flush=True)
-          keep = [line for line in lines[20:] if "ended abruptly" not in line and "curve preferences" not in line]
-          print(f"error: T2b {sum('ended abruptly' in line for line in lines)} lines about requests cut off", flush=True)
-          for index, line in enumerate(keep[-7:]):
-              print(f"error: T3.{index:02d} {hide(line)[:230]}", flush=True)
+          # Holds the tunnel still for a moment, the way a starved Mac does, to see how
+          # long the session stays out of reach afterwards.
+          before = len(open(f"{temp}/tunnel.log", errors="replace").read().splitlines())
+          print("error: S0 held from", run("date -u +%H:%M:%S"), f"for {HOLD} s", flush=True)
+          run("pkill -STOP cloudflared")
+          time.sleep(HOLD)
+          run("pkill -CONT cloudflared")
+          time.sleep(8)
+          lines = open(f"{temp}/tunnel.log", errors="replace").read().splitlines()[before:]
+          keep = [line for line in lines if "ended abruptly" not in line and "curve preferences" not in line and "Request failed" not in line]
+          print(f"error: S1 now {run('date -u +%H:%M:%S')} | {len(lines)} new log lines", flush=True)
+          for index, line in enumerate(keep[-6:]):
+              print(f"error: S2.{index} {hide(line)[:230]}", flush=True)
           EOF
           exit 1
     settings:
