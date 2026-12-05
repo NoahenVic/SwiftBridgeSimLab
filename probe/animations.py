@@ -82,7 +82,7 @@ def busiest():
 SEEN = ["WindowServer", "Simulator.app/Contents/MacOS/Simulator", "SimMetalHost", "SimRenderServer",
         "/backboardd", "/SpringBoard", "Preferences.app/Preferences", "ffmpeg", "sim_screen"]
 # Busy in the background on a new simulator, and nothing an app waits for.
-NOISY = ["/diagnosticd", "BackgroundShortcutRunner", "WidgetRenderer", "iconservicesagent",
+NOISY = ["BackgroundShortcutRunner", "WidgetRenderer", "iconservicesagent",
          "PasswordBreachAgent", "/mobileassetd", "/searchd", "/remindd", "/suggestd",
          "photoanalysisd", "mediaanalysisd", "/healthd", "StatusKitAgent", "/callservicesd"]
 BOOSTED = False
@@ -185,37 +185,34 @@ def sim(command, timeout=60):
 
 print("load:", run("uptime").strip(), "| cores", run("sysctl -n hw.ncpu").strip(), flush=True)
 print("window:", window(), flush=True)
-print("sudo:", run("sudo -n true && echo allowed || echo refused").strip(), flush=True)
 
 # Once without measuring, so the simulator has done each animation before.
 animate(8, window())
 
-for turn in (1, 2):
+
+def pair(label):
+    """The same conditions with and without priority for the display path,
+    twice over and in turns."""
+    global BOOSTED
+    for turn in (1, 2):
+        BOOSTED = False
+        boost(False)
+        measure(f"{label}{turn}-plain")
+        BOOSTED = True
+        measure(f"{label}{turn}-display-first")
     BOOSTED = False
     boost(False)
-    measure(f"{turn}a-as-a-session-records")
-    BOOSTED = True
-    measure(f"{turn}b-display-path-first")
-    print("priorities:", run("ps -Ao nice,pcpu,comm -r | head -n 9 | awk '{n=split($3,a,\"/\"); printf \"%s(%s)=%s \", a[n], $1, $2}'").strip(), flush=True)
 
-# What is the push service saying, a thousand times a second?
-lines = run(f'xcrun simctl spawn "{UDID}" log stream --style compact --timeout 2 --predicate \'process == "apsd"\'', timeout=20).splitlines()
-print(f"apsd: {len(lines)} lines in 2 s, such as:", flush=True)
-for line in lines[5:9]:
-    print("   ", line[:230], flush=True)
 
-print("stop apsd:", sim("launchctl bootout system/com.apple.apsd 2>&1").strip()[:160] or "no complaint", flush=True)
-time.sleep(3)
-if pids("RuntimeRoot.*/apsd"):
-    print("apsd is back, so it is paused instead", flush=True)
-    run("pkill -STOP -f 'RuntimeRoot.*/apsd'")
+pair("A-as-it-is-")
+
+print("stop apsd:", sim("launchctl bootout system/com.apple.apsd 2>&1").strip()[:120] or "no complaint", flush=True)
+time.sleep(4)
+print("apsd still running:", bool(pids("RuntimeRoot.*/apsd")), flush=True)
+chatter("logs-simulator-without-apsd", f'xcrun simctl spawn "{UDID}" log stream --style compact --timeout 4')
+pair("B-no-push-service-")
+
 print("quietened:", quieten(), "background processes", flush=True)
 time.sleep(4)
-
-for turn in (3, 4):
-    BOOSTED = False
-    boost(False)
-    measure(f"{turn}c-quiet-daemons-only")
-    BOOSTED = True
-    measure(f"{turn}d-quiet-daemons-and-display-first")
+pair("C-and-quiet-daemons-")
 print("load:", run("uptime").strip(), flush=True)

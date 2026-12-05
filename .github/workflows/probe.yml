@@ -25,6 +25,12 @@ jobs:
         run: |
           set +e
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          busy() {
+            # The busiest processes over three seconds, on one line.
+            echo "$1: $(top -l 2 -s 3 -n 7 -o cpu -stats command,cpu | tail -n 8 | tr -s ' ' | tr '\n' ' ')"
+          }
+          echo "log settings on the Mac: $(sudo -n log config --status 2>&1 | tr '\n' ' ')"
+          busy "before anything"
           swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift &
           command -v ffmpeg > /dev/null || brew install ffmpeg > /dev/null 2>&1
           wait
@@ -37,6 +43,9 @@ jobs:
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
           xcrun simctl boot "$UDID" > /dev/null 2>&1
           xcrun simctl bootstatus "$UDID" -b > /dev/null
+          echo "log settings in the simulator: $(xcrun simctl spawn "$UDID" log config --status 2>&1 | tr '\n' ' ')"
+          sleep 45
+          busy "simulator booted, no window"
           xcrun simctl launch "$UDID" com.apple.Preferences
           "$H" check
           "$H" display 1600 1200
@@ -49,7 +58,8 @@ jobs:
           sleep 2
           "$H" window
           # A session is usually a few minutes old before anyone touches it.
-          sleep 120
+          sleep 75
+          busy "window open and settled"
           exit 0
 
       - name: Measure the animations
