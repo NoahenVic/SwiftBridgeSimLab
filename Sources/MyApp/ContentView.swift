@@ -1,44 +1,35 @@
 import SwiftUI
 
+/// The app's root: the sign-in screen, or the tabs once someone is in.
 struct ContentView: View {
-    @State private var taps = 0
+    @StateObject private var session = Session()
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.05, green: 0.45, blue: 0.95),
-                    Color(red: 0.10, green: 0.80, blue: 0.70),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            VStack(spacing: 24) {
-                Image(systemName: "swift")
-                    .font(.system(size: 72, weight: .bold))
-
-                Text("MyApp")
-                    .font(.largeTitle.bold())
-
-                Text("Changed on Windows.\nRebuilt while you watch.")
-                    .font(.title3)
-                    .multilineTextAlignment(.center)
-                    .opacity(0.9)
-
-                Button {
-                    taps += 1
-                } label: {
-                    Text(taps == 0 ? "Tap me" : "Tapped \(taps) times")
-                        .font(.headline)
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 14)
-                        .background(.white.opacity(0.2), in: Capsule())
-                }
+            if session.isSignedIn {
+                MainView()
+                    .transition(.opacity.combined(with: .scale(scale: 1.04)))
+            } else {
+                LoginView()
+                    .transition(.opacity)
             }
-            .foregroundStyle(.white)
-            .padding()
+        }
+        .environmentObject(session)
+        .preferredColorScheme(.dark)
+        .tint(Color(red: 1.0, green: 0.62, blue: 0.30))
+    }
+}
+
+/// The three tabs. On iOS 26 the tab bar is Liquid Glass by itself.
+struct MainView: View {
+    var body: some View {
+        TabView {
+            HomeView()
+                .tabItem { Label("Home", systemImage: "house.fill") }
+            ExploreView()
+                .tabItem { Label("Explore", systemImage: "square.grid.2x2.fill") }
+            ProfileView()
+                .tabItem { Label("Profile", systemImage: "person.fill") }
         }
     }
 }
