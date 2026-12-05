@@ -98,6 +98,13 @@ MAX_NAME = 200
 # has not described its screen yet. The CLI gives up on a call after 25
 # seconds, and one reading can take 7.
 ELEMENTS_WAIT = 14
+# How long after it was first asked a device may take to start describing its
+# screen. Measured: 9 to 30 seconds. After this long, a screen with nothing
+# on it is taken for one that has nothing with a name.
+ELEMENTS_START = 90
+# The Simulator's own view of the device runs a little behind the device.
+# Asked right after a touch, it still describes the screen from before.
+ELEMENTS_SETTLE = 2.0
 # Kinds of element that are worth listing even without a name, because they
 # can be touched.
 TOUCHED = {
@@ -412,13 +419,15 @@ def flagged(value):
     return value in (True, 1, "1", "true")
 
 
-def listing(kind, name, value, box, bounds, disabled=False, selected=False, focused=False):
+def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected=False, focused=False):
     """One element as it is listed, or nothing when it is not worth listing:
     off the screen, or with neither a name nor a way to be touched.
 
     `box` is (left, top, width, height) and `bounds` the screen's (left, top,
     right, bottom), both in the unit that touches are sent in. What is listed
-    is the part of the element that is on the screen.
+    is the part of the element that is on the screen. `touch` is where the
+    element says a touch should land, which is passed on when it lies in
+    that part.
     """
     name = " ".join(str(name or "").split())[:MAX_NAME]
     value = " ".join(str(value or "").split())[:MAX_NAME]
@@ -438,10 +447,16 @@ def listing(kind, name, value, box, bounds, disabled=False, selected=False, focu
         "x": round(left, 4), "y": round(top, 4),
         "width": round(right - left, 4), "height": round(bottom - top, 4),
     }
+    if touch and left <= touch[0] <= right and top <= touch[1] <= bottom:
+        entry["touch_x"], entry["touch_y"] = round(touch[0], 4), round(touch[1], 4)
     for flag, holds in (("disabled", disabled), ("selected", selected), ("focused", focused)):
         if holds:
             entry[flag] = True
     return entry
+
+
+class NotYet(Exception):
+    """The device has not started describing its screen."""
 
 
 def device_part(everything):
@@ -489,6 +504,9 @@ class Window:
         # Whether the device has described its screen yet. It starts doing
         # so only once somebody asks, and the first answers are empty.
         self.described = False
+        # When it was first asked to, and when the simulator was last touched.
+        self.asked_at = None
+        self.touched_at = 0.0
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -623,16 +641,28 @@ class Window:
         # An empty screen is asked about again. Between two screens of the
         # app that is over in a moment. Before the device has ever described
         # its screen it was measured at 9 seconds, and can be more.
-        until = time.time() + (5 if self.described else ELEMENTS_WAIT)
+        began = time.time()
+        if self.asked_at is None:
+            self.asked_at = began
+        settling = self.touched_at + ELEMENTS_SETTLE - began
+        if settling > 0:
+            time.sleep(settling)
+        until = began + (5 if self.described else ELEMENTS_WAIT)
         while True:
             seen = self.read_window()
             screen, inside = device_part(seen["elements"])
             if inside or time.time() >= until:
                 break
             time.sleep(1.5)
-        if inside and not self.described:
+        if not self.described:
+            waited = time.time() - self.asked_at
+            if not inside and waited < ELEMENTS_START:
+                raise NotYet()
             self.described = True
-            log("the device describes its screen")
+            if inside:
+                log(f"the device describes its screen, {waited:.0f} s after it was first asked")
+            else:
+                log(f"the device described nothing in {waited:.0f} s; its screen is taken to have no names")
 
         across, down = max(self.width - 1, 1), max(self.height - 1, 1)
 
@@ -642,6 +672,12 @@ class Window:
                 (element["x"] - self.left) / across, (element["y"] - self.top) / down,
                 element["width"] / across, element["height"] / down,
             )
+
+        def touched(element):
+            """Where a touch on it should land, as fractions of the picture."""
+            if "touch_x" not in element:
+                return None
+            return (element["touch_x"] - self.left) / across, (element["touch_y"] - self.top) / down
 
         left, top, width, height = placed(screen)
         listed = []
@@ -656,6 +692,7 @@ class Window:
             entry = listing(
                 kind, element["label"] or element["title"], value,
                 placed(element), (left, top, left + width, top + height),
+                touch=touched(element),
                 disabled=element.get("enabled") is False,
                 selected=selected,
                 focused=element.get("focused") is True,
@@ -668,6 +705,7 @@ class Window:
 
     def send(self, line):
         """Hands one input command to the helper and waits for its answer."""
+        self.touched_at = time.time()
         with self.lock:
             if self.input is None or self.input.poll() is not None:
                 self.input = subprocess.Popen(
@@ -1276,6 +1314,8 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/elements":
             try:
                 found = DEVICE.elements()
+            except NotYet:
+                return self.reply(503, {"error": "the device is not describing its screen yet"})
             except Exception as error:
                 log(f"elements failed: {error}")
                 return self.reply(502, {"error": "what is on the screen could not be read"})

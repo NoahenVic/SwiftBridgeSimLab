@@ -264,6 +264,14 @@ func axFlag(_ value: AnyObject?) -> Bool? {
     return (value as? NSNumber)?.boolValue
 }
 
+func axPoint(_ value: AnyObject?) -> CGPoint? {
+    guard let value = value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    guard AXValueGetValue(value as! AXValue, .cgPoint, &point), point.x.isFinite, point.y.isFinite
+    else { return nil }
+    return point
+}
+
 func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
     guard let position = position, let size = size,
           CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
@@ -308,7 +316,7 @@ func screenElements() -> [String: Any]? {
     let names = [
         "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
         "AXHelp", "AXIdentifier", "AXPosition", "AXSize", "AXEnabled", "AXFocused",
-        "AXSelected", "AXChildren",
+        "AXSelected", "AXChildren", "AXActivationPoint",
     ]
     // A screen has a few dozen elements. The limits are for one that never
     // ends, such as a list that makes its rows as they are asked for.
@@ -432,6 +440,12 @@ func screenElements() -> [String: Any]? {
         if let enabled = axFlag(values[10]) { entry["enabled"] = enabled }
         if let focused = axFlag(values[11]) { entry["focused"] = focused }
         if let selected = axFlag(values[12]) { entry["selected"] = selected }
+        // Where the element says a touch should land to use it. For a
+        // switch with its name beside it, that is the switch, not the middle.
+        if let touch = axPoint(values[14]) {
+            entry["touch_x"] = Double(touch.x)
+            entry["touch_y"] = Double(touch.y)
+        }
         found.append(entry)
 
         var children: [AXUIElement] = (values[13] as? [AXUIElement]) ?? []
