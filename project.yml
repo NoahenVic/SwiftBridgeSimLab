@@ -13,6 +13,25 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
+    preBuildScripts:
+      - name: Diagnose
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 - <<'EOF'
+          import subprocess
+
+          # Holds the tunnel still a little later, after this build has reported back,
+          # the way a starved Mac does. The next change is then sent while the Mac is
+          # out of reach.
+          subprocess.Popen(
+              "sleep 25; pkill -STOP cloudflared; sleep 40; pkill -CONT cloudflared",
+              shell=True, start_new_session=True,
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+          )
+          now = subprocess.run("date -u +%H:%M:%S", shell=True, capture_output=True, text=True).stdout.strip()
+          print(f"error: L0 now {now}; the tunnel is held still 25 s from now, for 40 s", flush=True)
+          EOF
+          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab
