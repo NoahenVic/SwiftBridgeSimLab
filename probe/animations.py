@@ -122,7 +122,7 @@ def measure(name, rate=60, encode=True):
                "-map", "[b]", "-fps_mode", "passthrough", "-f", "framemd5", "-y", marks]
     recorder = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if BOOSTED:
-        boost(True)
+        run(f"sudo -n renice -n -20 -p {recorder.pid}")
     load = {}
     threading.Thread(target=lambda: load.update(top=busiest()), daemon=True).start()
     time.sleep(1.0)
@@ -183,36 +183,46 @@ def sim(command, timeout=60):
     return run(f'xcrun simctl spawn "{UDID}" {command}', timeout=timeout)
 
 
-print("load:", run("uptime").strip(), "| cores", run("sysctl -n hw.ncpu").strip(), flush=True)
+MODE = os.environ.get("MODE", "tuned")
+
+
+def state():
+    swap = run("sysctl -n vm.swapusage").strip()
+    pressure = run("memory_pressure 2>/dev/null | tail -n 1").strip()
+    return f"{run('uptime').strip().split('load averages:')[-1].strip()} | swap {swap} | {pressure}"
+
+
+def twice(label, rate=60):
+    for turn in (1, 2):
+        measure(f"{label}-{turn}", rate=rate)
+    print(f"   after {label}: load {state()}", flush=True)
+
+
+print("mode:", MODE, "| cores", run("sysctl -n hw.ncpu").strip(), "| load", state(), flush=True)
 print("window:", window(), flush=True)
 
 # Once without measuring, so the simulator has done each animation before.
 animate(8, window())
 
+twice("1-as-it-is")
+if MODE == "control":
+    for step in ("2", "3", "4", "5"):
+        time.sleep(6)
+        twice(f"{step}-still-as-it-is")
+    sys.exit(0)
 
-def pair(label):
-    """The same conditions with and without priority for the display path,
-    twice over and in turns."""
-    global BOOSTED
-    for turn in (1, 2):
-        BOOSTED = False
-        boost(False)
-        measure(f"{label}{turn}-plain")
-        BOOSTED = True
-        measure(f"{label}{turn}-display-first")
-    BOOSTED = False
-    boost(False)
-
-
-pair("A-as-it-is-")
-
-print("stop apsd:", sim("launchctl bootout system/com.apple.apsd 2>&1").strip()[:120] or "no complaint", flush=True)
-time.sleep(4)
+print("stop apsd:", sim("launchctl bootout system/com.apple.apsd 2>&1").strip()[:100] or "no complaint", flush=True)
+time.sleep(5)
 print("apsd still running:", bool(pids("RuntimeRoot.*/apsd")), flush=True)
-chatter("logs-simulator-without-apsd", f'xcrun simctl spawn "{UDID}" log stream --style compact --timeout 4')
-pair("B-no-push-service-")
+twice("2-push-service-stopped")
 
-print("quietened:", quieten(), "background processes", flush=True)
-time.sleep(4)
-pair("C-and-quiet-daemons-")
-print("load:", run("uptime").strip(), flush=True)
+boost(True)
+BOOSTED = True
+twice("3-and-display-path-first")
+
+print("live log stream off:", sim("log config --mode 'stream:default' 2>&1").strip()[:160] or "no complaint", flush=True)
+print("log settings now:", sim("log config --status 2>&1").strip(), flush=True)
+time.sleep(5)
+twice("4-and-no-live-log-stream")
+
+twice("5-and-recorded-at-30", rate=30)
