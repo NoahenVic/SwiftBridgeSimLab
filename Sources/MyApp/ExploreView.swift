@@ -131,7 +131,12 @@ struct PlaceDetail: View {
             .padding(20)
             .foregroundStyle(.white)
         }
-        .background(Backdrop(colors: [place.top, place.bottom, Color(red: 0.05, green: 0.06, blue: 0.14)]))
+        // Darker than the picture at the top, so that the picture stands out.
+        .background(Backdrop(colors: [
+            place.bottom,
+            Color(red: 0.07, green: 0.08, blue: 0.18),
+            Color(red: 0.04, green: 0.05, blue: 0.12),
+        ]))
         .navigationBarTitleDisplayMode(.inline)
     }
 

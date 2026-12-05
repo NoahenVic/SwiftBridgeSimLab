@@ -59,6 +59,15 @@ struct ProfileView: View {
                     }
                     .buttonStyle(.plain)
                     .glass(cornerRadius: 22, interactive: true)
+                    // Asked at the button, so the question appears beside it.
+                    .confirmationDialog("Sign out of this demo?", isPresented: $asking, titleVisibility: .visible) {
+                        Button("Sign out", role: .destructive) {
+                            withAnimation(.easeInOut(duration: 0.4)) {
+                                session.signOut()
+                            }
+                        }
+                        Button("Stay", role: .cancel) {}
+                    }
 
                     Text("A demo app. Nothing you type leaves this phone.")
                         .font(.footnote)
@@ -70,14 +79,6 @@ struct ProfileView: View {
             }
             .background(Backdrop(colors: Backdrop.night))
             .navigationTitle("Profile")
-            .confirmationDialog("Sign out of this demo?", isPresented: $asking, titleVisibility: .visible) {
-                Button("Sign out", role: .destructive) {
-                    withAnimation(.easeInOut(duration: 0.4)) {
-                        session.signOut()
-                    }
-                }
-                Button("Stay", role: .cancel) {}
-            }
         }
     }
 
