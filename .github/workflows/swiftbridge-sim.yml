@@ -40,7 +40,7 @@ jobs:
   session:
     name: Simulator session
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 55
     # Inputs reach the scripts as environment variables, never as inline text.
     env:
       SCHEME: ${{ inputs.scheme }}
@@ -136,6 +136,7 @@ jobs:
             done
             [ -f "$RUNNER_TEMP/tunnel.url" ] || touch "$RUNNER_TEMP/tunnel.failed"
             command -v ffmpeg > /dev/null || brew install ffmpeg || true
+            touch "$RUNNER_TEMP/tools.done"
           ) > "$RUNNER_TEMP/tools.log" 2>&1 &
 
       - name: Compile
@@ -290,6 +291,26 @@ jobs:
           path: ${{ runner.temp }}/wda-products
           key: swiftbridge-wda-${{ env.WDA_VERSION }}-${{ runner.arch }}-${{ steps.pick.outputs.toolchain }}
 
+      # The video encoder is installed in the background from the start. On
+      # a small Mac that can take longer than everything else, and a session
+      # opened before it is done shows a picture every second or so instead
+      # of video. So the session waits for it here, where the wait does not
+      # count against the session's time.
+      - name: Get the video ready
+        run: |
+          for attempt in $(seq 1 480); do
+            if [ -f "$RUNNER_TEMP/tools.done" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if command -v ffmpeg > /dev/null; then
+            echo "The video encoder is ready"
+          else
+            tail -n 5 "$RUNNER_TEMP/tools.log" 2> /dev/null || true
+            echo "The video encoder is not installed; the session will show single pictures"
+          fi
+
       - name: Open session
         env:
           # A secret, so it never appears in logs. The CLI sets it per session.
@@ -338,6 +359,15 @@ jobs:
             echo "--- agent"; cat "$RUNNER_TEMP/agent.log" || true
             echo "error: the agent beside the simulator did not start"
             exit 1
+          fi
+          # Give the video a moment to start, so the first thing shown moves.
+          if command -v ffmpeg > /dev/null; then
+            for attempt in $(seq 1 45); do
+              if grep -q "video is live" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
+                break
+              fi
+              sleep 1
+            done
           fi
 
           mkdir -p session

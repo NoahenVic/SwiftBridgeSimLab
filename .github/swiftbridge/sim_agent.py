@@ -207,6 +207,8 @@ class Video:
         self.codec = None
         self.viewers = set()
         self.began = time.time()
+        # Whether a first key frame has been seen since the stream began.
+        self.live = False
 
     def restart(self):
         """Forgets the stream so far, for when a new one begins with another
@@ -214,6 +216,7 @@ class Video:
         with self.lock:
             self.group = []
             self.codec = None
+            self.live = False
             for viewer in self.viewers:
                 viewer.dropped = True
             self.viewers = set()
@@ -236,6 +239,9 @@ class Video:
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
         with self.lock:
             if key:
+                if not self.live:
+                    self.live = True
+                    log("video is live")
                 self.group = []
             elif not self.group:
                 return  # Nothing can be decoded before the first key frame.
@@ -773,8 +779,12 @@ class Rebuild:
         with self.lock:
             self.stage = stage
         try:
+            # At low priority, so the work takes only what drawing, recording
+            # and sending the screen leave over. On a Mac with three cores a
+            # compile at full priority starves them, and the session stops
+            # answering until it is done.
             done = subprocess.run(
-                command, cwd=WORKSPACE, capture_output=True, text=True,
+                ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
                 errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
