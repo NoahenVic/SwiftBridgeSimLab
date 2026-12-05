@@ -13,42 +13,6 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
-    preBuildScripts:
-      - name: Diagnose
-        basedOnDependencyAnalysis: false
-        script: |
-          /usr/bin/python3 - <<'EOF'
-          import subprocess, time
-
-          def run(command):
-              return subprocess.run(command, shell=True, capture_output=True, text=True).stdout
-
-          def busiest(count):
-              rows = []
-              for line in run("ps -Ao pcpu,comm -r").splitlines()[1:count + 1]:
-                  cpu, _, path = line.strip().partition(" ")
-                  path = path.strip()
-                  where = "S:" if ("RuntimeRoot" in path or "CoreSimulator" in path) else ""
-                  rows.append(f"{where}{path.rsplit('/', 1)[-1][:20]}={cpu}")
-              return " ".join(rows)
-
-          def idle(name):
-              out = run("top -l 2 -s 3 -n 0")
-              usage = [line for line in out.splitlines() if line.startswith("CPU usage")][-1]
-              print(f"error: {name} {usage.replace('CPU usage: ', '')} | {busiest(11)}", flush=True)
-
-          print("error: P1 " + busiest(13), flush=True)
-          clients = run("ps -Ao pid,args | grep -E '[l]og stream|[l]og collect|[s]imctl spawn|[o]slog|[C]onsole.app' | cut -c1-110 | tr '\\n' ';'")
-          print(f"error: L1 streaming clients: {clients or 'none'}", flush=True)
-          idle("B0-before")
-          run("pkill -STOP -f 'RuntimeRoot.*/apsd'")
-          time.sleep(4)
-          idle("A1-push-daemon-paused")
-          run("pkill -STOP -f 'RuntimeRoot.*/diagnosticd'")
-          time.sleep(4)
-          idle("A2-sim-log-daemon-paused")
-          EOF
-          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab

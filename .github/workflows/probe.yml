@@ -1,5 +1,5 @@
-# A lab experiment, not part of SwiftBridge: does recording the display with
-# ffmpeg still give a real picture after the display's size is changed?
+# A lab experiment, not part of SwiftBridge: what makes the simulator's big
+# animations stutter in a recording on a GitHub runner?
 name: Probe
 
 run-name: "Probe [${{ inputs.note }}]"
@@ -17,11 +17,11 @@ permissions:
 jobs:
   probe:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
-      - name: Record the display at several sizes
+      - name: Get the simulator on screen
         run: |
           set +e
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -29,40 +29,34 @@ jobs:
           command -v ffmpeg > /dev/null || brew install ffmpeg > /dev/null 2>&1
           wait
           H="$RUNNER_TEMP/sim_screen"
+          UDID=$(xcrun simctl list devices available -j | jq -r '
+            [ .devices | to_entries | map(select(.key | test("SimRuntime\\.iOS-")))
+              | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
+              | .[] | .value[] | select(.isAvailable) | select(.name | test("^iPhone [0-9]+ Pro$")) ]
+            | first | .udid')
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" > /dev/null 2>&1
+          xcrun simctl bootstatus "$UDID" -b > /dev/null
+          xcrun simctl launch "$UDID" com.apple.Preferences
+          "$H" check
+          "$H" display 1600 1200
+          defaults write com.apple.dock autohide -bool true
+          killall Dock > /dev/null 2>&1
+          open -a Simulator --args -CurrentDeviceUDID "$UDID"
+          for attempt in $(seq 1 90); do "$H" window > /dev/null 2>&1 && break; sleep 1; done
+          sleep 2
+          echo "key 19 cmd" | "$H" serve > /dev/null
+          sleep 2
+          "$H" window
+          # A session is usually a few minutes old before anyone touches it.
+          sleep 60
+          exit 0
+
+      - name: Measure the animations
+        run: |
           mkdir -p out
-          open -a TextEdit
-          sleep 3
-
-          record() {
-            # $1 names the picture, $2 is the format, $3 any extra input options.
-            ffmpeg -hide_banner -loglevel error -f avfoundation -framerate 60 -capture_cursor 0 \
-              -pixel_format "$2" $3 -i "Capture screen 0:none" -t 3 \
-              -c:v libx264 -preset ultrafast -tune zerolatency -crf 25 -pix_fmt yuv420p \
-              -fps_mode passthrough -y out/clip.mp4 2>&1 | grep -v "not linked\|IOServiceMatching" | tail -n 3
-            echo "$1: $(ffprobe -v error -count_frames -select_streams v:0 \
-              -show_entries stream=nb_read_frames,width,height -of csv=p=0 out/clip.mp4)"
-            ffmpeg -hide_banner -loglevel error -i out/clip.mp4 -vf "select=eq(n\,30),scale=640:-2" \
-              -frames:v 1 -y "out/$1.png"
-            rm -f out/clip.mp4
-          }
-
-          echo "=== as the runner starts"
-          "$H" window; "$H" check
-          screencapture -x out/start-screencapture.png
-          record start-nv12 nv12
-          record start-bgr0 bgr0
-
-          for SIZE in "1600 1200" "1920 1080" "1280 960"; do
-            NAME=$(echo "$SIZE" | tr ' ' x)
-            echo "=== display at $NAME"
-            "$H" display $SIZE
-            sleep 3
-            system_profiler SPDisplaysDataType | grep -i "resolution"
-            screencapture -x "out/$NAME-screencapture.png"
-            record "$NAME-nv12" nv12
-            record "$NAME-bgr0" bgr0
-            record "$NAME-bgr0-sized" bgr0 "-video_size $NAME"
-          done
+          python3 probe/animations.py "$RUNNER_TEMP/sim_screen" "$SIM_UDID" out 2>&1 | tee out/results.txt
+          rm -f out/*.md5
           exit 0
 
       - name: Keep results
