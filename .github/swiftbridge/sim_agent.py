@@ -1027,6 +1027,9 @@ class Handler(BaseHTTPRequestHandler):
                     "height": DEVICE.height,
                     "device": os.environ.get("SIM_NAME", ""),
                     "runtime": os.environ.get("SIM_RUNTIME", ""),
+                    # GitHub hands out Macs with three cores and with five,
+                    # and big animations are only smooth on the larger.
+                    "cores": os.cpu_count() or 0,
                     "seconds_left": max(0, int(SESSION_ENDS - time.time())),
                     "video": VIDEO.codec is not None,
                     "pictures_per_second": PICTURES.per_second(),
