@@ -13,6 +13,26 @@ targets:
     platform: iOS
     sources:
       - Sources/SimLab
+    preBuildScripts:
+      - name: Diagnose
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 - <<'EOF'
+          import os, shutil, subprocess
+
+          temp = os.environ.get("RUNNER_TEMP") or "/Users/runner/work/_temp"
+
+          def run(command):
+              return subprocess.run(command, shell=True, capture_output=True, text=True).stdout.strip()
+
+          print("error: V1 ffmpeg at", shutil.which("ffmpeg") or run("ls /opt/homebrew/bin/ffmpeg 2>&1"), "| running:", run("pgrep -fl ffmpeg | cut -c1-120 | tr '\\n' ';'") or "none", flush=True)
+          print("error: V2 brew:", run("pgrep -fl 'brew|curl|cloudflared' | cut -c1-90 | tr '\\n' ';'") or "none", flush=True)
+          for index, line in enumerate(run(f"tail -n 6 '{temp}/tools.log'").splitlines()):
+              print(f"error: V3.{index} tools: {line[:240]}", flush=True)
+          for index, line in enumerate(run(f"tail -n 5 '{temp}/agent.log' | grep -v token").splitlines()):
+              print(f"error: V4.{index} agent: {line[:240]}", flush=True)
+          EOF
+          exit 1
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.SimLab
