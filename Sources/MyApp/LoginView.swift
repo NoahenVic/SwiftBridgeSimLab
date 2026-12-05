@@ -24,7 +24,6 @@ struct LoginView: View {
                         .padding(22)
                         .glass(cornerRadius: 30)
                     Text("Welcome, agent")
-                    let broken: Int = "not a number"
                         .font(.largeTitle.bold())
                     Text("Type anything. Nothing is checked.")
                         .font(.subheadline)
