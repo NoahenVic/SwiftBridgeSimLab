@@ -77,6 +77,36 @@ def busiest():
     return f"{usage} | {' '.join(rows)}"
 
 
+# What a person looks at: the Mac's window server, the Simulator and the parts
+# of iOS that draw the screen, the app in front, and the recording.
+SEEN = ["WindowServer", "Simulator.app/Contents/MacOS/Simulator", "SimMetalHost", "SimRenderServer",
+        "/backboardd", "/SpringBoard", "Preferences.app/Preferences", "ffmpeg", "sim_screen"]
+# Busy in the background on a new simulator, and nothing an app waits for.
+NOISY = ["/diagnosticd", "BackgroundShortcutRunner", "WidgetRenderer", "iconservicesagent",
+         "PasswordBreachAgent", "/mobileassetd", "/searchd", "/remindd", "/suggestd",
+         "photoanalysisd", "mediaanalysisd", "/healthd", "StatusKitAgent", "/callservicesd"]
+BOOSTED = False
+
+
+def pids(pattern):
+    return run(f"pgrep -f '{pattern}'").split()
+
+
+def boost(on):
+    for pattern in SEEN:
+        for pid in pids(pattern):
+            run(f"sudo -n renice -n {-20 if on else 0} -p {pid}")
+
+
+def quieten():
+    count = 0
+    for pattern in NOISY:
+        for pid in pids(pattern):
+            run(f"sudo -n taskpolicy -b -p {pid}")
+            count += 1
+    return count
+
+
 def measure(name, rate=60, encode=True):
     box = window()
     x, y, width, height = box
@@ -91,6 +121,8 @@ def measure(name, rate=60, encode=True):
                *(video if encode else ["-map", "[a]", "-f", "null", "-"]),
                "-map", "[b]", "-fps_mode", "passthrough", "-f", "framemd5", "-y", marks]
     recorder = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if BOOSTED:
+        boost(True)
     load = {}
     threading.Thread(target=lambda: load.update(top=busiest()), daemon=True).start()
     time.sleep(1.0)
@@ -153,29 +185,37 @@ def sim(command, timeout=60):
 
 print("load:", run("uptime").strip(), "| cores", run("sysctl -n hw.ncpu").strip(), flush=True)
 print("window:", window(), flush=True)
+print("sudo:", run("sudo -n true && echo allowed || echo refused").strip(), flush=True)
 
-measure("1-as-a-session-records")
-measure("2-recorded-at-30", rate=30)
-measure("3-recorded-not-encoded", encode=False)
+# Once without measuring, so the simulator has done each animation before.
+animate(8, window())
 
-chatter("logs-simulator", f'xcrun simctl spawn "{UDID}" log stream --style compact --timeout 4')
-chatter("logs-mac", "log stream --style compact --timeout 4")
-print("streaming:", run("ps -Ao pid,pcpu,args | grep -E '[l]og stream|[d]iagnosticd|[a]psd' | cut -c1-150").strip(), flush=True)
+for turn in (1, 2):
+    BOOSTED = False
+    boost(False)
+    measure(f"{turn}a-as-a-session-records")
+    BOOSTED = True
+    measure(f"{turn}b-display-path-first")
+    print("priorities:", run("ps -Ao nice,pcpu,comm -r | head -n 9 | awk '{n=split($3,a,\"/\"); printf \"%s(%s)=%s \", a[n], $1, $2}'").strip(), flush=True)
 
-# The push service keeps trying to reach Apple and keeps failing on a runner.
-run("pkill -STOP -f 'RuntimeRoot.*/apsd'")
+# What is the push service saying, a thousand times a second?
+lines = run(f'xcrun simctl spawn "{UDID}" log stream --style compact --timeout 2 --predicate \'process == "apsd"\'', timeout=20).splitlines()
+print(f"apsd: {len(lines)} lines in 2 s, such as:", flush=True)
+for line in lines[5:9]:
+    print("   ", line[:230], flush=True)
+
+print("stop apsd:", sim("launchctl bootout system/com.apple.apsd 2>&1").strip()[:160] or "no complaint", flush=True)
 time.sleep(3)
-measure("4-push-service-paused")
-run("pkill -CONT -f 'RuntimeRoot.*/apsd'")
+if pids("RuntimeRoot.*/apsd"):
+    print("apsd is back, so it is paused instead", flush=True)
+    run("pkill -STOP -f 'RuntimeRoot.*/apsd'")
+print("quietened:", quieten(), "background processes", flush=True)
+time.sleep(4)
 
-# iOS's own settings for less motion and no see-through panels.
-sim("defaults write com.apple.Accessibility ReduceMotionEnabled -bool true")
-sim("defaults write com.apple.Accessibility EnhancedBackgroundContrastEnabled -bool true")
-sim("launchctl kickstart -k system/com.apple.backboardd", timeout=30)
-time.sleep(25)
-run(f'xcrun simctl launch "{UDID}" com.apple.Preferences')
-time.sleep(8)
-print("accessibility:", sim("defaults read com.apple.Accessibility ReduceMotionEnabled").strip(),
-      sim("defaults read com.apple.Accessibility EnhancedBackgroundContrastEnabled").strip(), flush=True)
-measure("5-less-motion-and-no-transparency")
-measure("6-the-same-at-30", rate=30)
+for turn in (3, 4):
+    BOOSTED = False
+    boost(False)
+    measure(f"{turn}c-quiet-daemons-only")
+    BOOSTED = True
+    measure(f"{turn}d-quiet-daemons-and-display-first")
+print("load:", run("uptime").strip(), flush=True)
