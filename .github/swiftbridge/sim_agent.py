@@ -104,12 +104,18 @@ TOUCHED = {
 # Kinds that only hold other elements. Their names say little, and a tap in
 # their middle lands on whatever happens to be there.
 HOLDERS = {
-    "application", "window", "group", "other", "scroll area", "scroll view", "table",
+    "application", "window", "group", "scroll area", "scroll view", "table",
     "collection view", "list", "outline", "layout area", "split group", "tab group",
     "tab bar", "navigation bar", "toolbar", "unknown",
 }
 # What macOS calls an element more exactly than by its role.
 SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle"}
+# What macOS calls the part of the Simulator's window that is the device's
+# screen. Everything the app shows lies inside it.
+DEVICE_SCREEN = "iOSContentGroup"
+# Kinds that go by a plainer name. The last two are what an element is
+# called that the app describes itself, such as a drawing with a label.
+KINDS = {"static text": "text", "generic element": "element", "other": "element"}
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # The start of a unit inside an H.264 stream, with the byte that says its kind.
@@ -393,7 +399,7 @@ def kind_of(name):
         if name.startswith(prefix):
             name = name[len(prefix):]
     words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower()
-    return "text" if words == "static text" else words
+    return KINDS.get(words, words)
 
 
 def flagged(value):
@@ -402,12 +408,13 @@ def flagged(value):
     return value in (True, 1, "1", "true")
 
 
-def listing(kind, name, value, box, screen, disabled=False, selected=False, focused=False):
+def listing(kind, name, value, box, bounds, disabled=False, selected=False, focused=False):
     """One element as it is listed, or nothing when it is not worth listing:
     off the screen, or with neither a name nor a way to be touched.
 
-    `box` is (left, top, width, height) and `screen` the size of the screen,
-    both in the unit that touches are sent in.
+    `box` is (left, top, width, height) and `bounds` the screen's (left, top,
+    right, bottom), both in the unit that touches are sent in. What is listed
+    is the part of the element that is on the screen.
     """
     name = " ".join(str(name or "").split())[:MAX_NAME]
     value = " ".join(str(value or "").split())[:MAX_NAME]
@@ -417,21 +424,39 @@ def listing(kind, name, value, box, screen, disabled=False, selected=False, focu
         name, value = value, ""
     if value == name:
         value = ""
-    left, top, width, height = box
-    right, bottom = min(left + width, screen[0]), min(top + height, screen[1])
-    left, top = max(left, 0), max(top, 0)
+    left, top = max(box[0], bounds[0]), max(box[1], bounds[1])
+    right, bottom = min(box[0] + box[2], bounds[2]), min(box[1] + box[3], bounds[3])
     # What is left of it on the screen must be large enough to touch.
-    if right - left < screen[0] / 200 or bottom - top < screen[1] / 400:
+    if right - left < (bounds[2] - bounds[0]) / 200 or bottom - top < (bounds[3] - bounds[1]) / 400:
         return None
     entry = {
         "kind": kind, "label": name, "value": value,
         "x": round(left, 4), "y": round(top, 4),
         "width": round(right - left, 4), "height": round(bottom - top, 4),
     }
-    for flag, set_ in (("disabled", disabled), ("selected", selected), ("focused", focused)):
-        if set_:
+    for flag, holds in (("disabled", disabled), ("selected", selected), ("focused", focused)):
+        if holds:
             entry[flag] = True
     return entry
+
+
+def device_part(everything):
+    """Picks the device's screen out of everything in the Simulator's window,
+    which also holds the window's own buttons and the device's side buttons.
+    Returns the screen and the elements on it.
+
+    `everything` lists the elements in the order they were met, each with how
+    deep it lies, so what is on the screen follows the screen itself for as
+    long as it lies deeper."""
+    for at, element in enumerate(everything):
+        if element["subrole"] == DEVICE_SCREEN and "x" in element:
+            inside = []
+            for inner in everything[at + 1:]:
+                if inner["depth"] <= element["depth"]:
+                    break
+                inside.append(inner)
+            return element, inside
+    raise RuntimeError("the Simulator's window shows no device")
 
 
 class Window:
@@ -485,6 +510,7 @@ class Window:
     def run(self):
         threading.Thread(target=self.record_forever, daemon=True).start()
         threading.Thread(target=self.take_pictures, daemon=True).start()
+        threading.Thread(target=self.wake_elements, daemon=True).start()
 
     # Seeing
 
@@ -573,34 +599,58 @@ class Window:
 
     # Reading
 
+    def wake_elements(self):
+        """Asks once what is on the screen, when the session opens. The
+        device describes its screen only after somebody has asked for it, so
+        the first answer is empty; this makes that one nobody's."""
+        try:
+            self.elements()
+        except Exception as error:
+            log(f"the screen's elements could not be read: {error}")
+
+    def read_window(self):
+        """Everything macOS accessibility says is in the Simulator's window,
+        in the order it is met, each with how deep it lies."""
+        with self.reading:
+            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
+        if found.returncode != 0:
+            raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
+        return json.loads(found.stdout)
+
     def elements(self):
         """What is on the device's screen, by name: each element that has a
         name or can be touched, with where it is as fractions of the picture.
 
         The Simulator passes the device's accessibility on to the Mac, so the
         helper reads it from the Simulator's window like any Mac app's."""
-        with self.reading:
-            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
-        if found.returncode != 0:
-            raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
-        seen = json.loads(found.stdout)
+        for attempt in range(3):
+            if attempt:
+                # Nothing at all usually means the device is still waking
+                # its accessibility, or the app is between two screens.
+                time.sleep(1.5)
+            seen = self.read_window()
+            screen, inside = device_part(seen["elements"])
+            if inside:
+                break
+
         across, down = max(self.width - 1, 1), max(self.height - 1, 1)
+
+        def placed(element):
+            """An element's box as fractions of the picture."""
+            return (
+                (element["x"] - self.left) / across, (element["y"] - self.top) / down,
+                element["width"] / across, element["height"] / down,
+            )
+
+        left, top, width, height = placed(screen)
         listed = []
-        for element in seen["elements"]:
-            log("PROBE %(depth)s %(role)s/%(subrole)s kind=%(kind)r title=%(title)r label=%(label)r "
-                "value=%(value)r help=%(help)r id=%(id)r" % element
-                + " box=%s,%s,%s,%s" % tuple(element.get(key) for key in ("x", "y", "width", "height"))
-                + " flags=%s/%s/%s" % tuple(element.get(key) for key in ("enabled", "focused", "selected")))
-            if element["depth"] == 0 or "x" not in element:
+        for element in inside:
+            if "x" not in element:
                 continue
             entry = listing(
                 kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"]),
                 element["label"] or element["title"], element["value"],
-                (
-                    (element["x"] - self.left) / across, (element["y"] - self.top) / down,
-                    element["width"] / across, element["height"] / down,
-                ),
-                (1.0, 1.0),
+                placed(element), (left, top, left + width, top + height),
                 disabled=element.get("enabled") is False,
                 selected=element.get("selected") is True,
                 focused=element.get("focused") is True,
@@ -813,7 +863,7 @@ class WebDriver:
                     kind_of(str(node.get("type") or "")),
                     node.get("label") or node.get("name"), node.get("value"),
                     (box["x"], box["y"], box["width"], box["height"]),
-                    (self.width, self.height),
+                    (0, 0, self.width, self.height),
                     disabled=not flagged(node.get("isEnabled", True)),
                     selected=flagged(node.get("isSelected")),
                     focused=flagged(node.get("isFocused")),
