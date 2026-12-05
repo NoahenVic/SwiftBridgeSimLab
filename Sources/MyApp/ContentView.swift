@@ -7,8 +7,8 @@ struct ContentView: View {
         ZStack {
             LinearGradient(
                 colors: [
-                    Color(red: 0.94, green: 0.32, blue: 0.22),
-                    Color(red: 0.75, green: 0.35, blue: 0.95),
+                    Color(red: 0.05, green: 0.45, blue: 0.95),
+                    Color(red: 0.10, green: 0.80, blue: 0.70),
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -22,7 +22,7 @@ struct ContentView: View {
                 Text("MyApp")
                     .font(.largeTitle.bold())
 
-                Text("Written on Windows.\nBuilt on a Mac in the cloud.")
+                Text("Changed on Windows.\nRebuilt while you watch.")
                     .font(.title3)
                     .multilineTextAlignment(.center)
                     .opacity(0.9)
