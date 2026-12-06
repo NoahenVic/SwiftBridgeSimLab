@@ -1369,11 +1369,15 @@ class WebDriver:
 
 
 class BuildFailed(Exception):
-    """A step of a rebuild failed; `lines` say why, in a few lines."""
+    """A step of a rebuild failed; `lines` say why, in a few lines. `output`
+    is all that the failed command wrote. `mac` is set when the reason is
+    known to lie with the Mac and not with the code it was to build."""
 
-    def __init__(self, lines):
+    def __init__(self, lines, output="", mac=False):
         super().__init__(lines[0] if lines else "the build failed")
         self.lines = lines
+        self.output = output
+        self.mac = mac
 
 
 def why_it_failed(output):
@@ -1386,6 +1390,43 @@ def why_it_failed(output):
     if not lines:
         lines = [line.strip()[:300] for line in output.splitlines() if line.strip()][-5:]
     return lines[:12] or ["no reason was given"]
+
+
+# How long xcodebuild is given to find the simulator it is to build for. It
+# asks the simulator's service for it, and left to itself gives up after a
+# minute with "Unable to find a device", also when the device is there and
+# running and the service was only slow to answer, as on a busy Mac.
+DEVICE_WAIT = 120
+# How long after that complaint the build is tried once more.
+DEVICE_PAUSE = 5
+# The complaint. Xcode 26 says "a device"; older ones said "a destination".
+NO_DEVICE = re.compile(
+    r"xcodebuild: error: Unable to find a (device|destination) matching the provided destination specifier"
+)
+
+
+HACK_TRIES = [0]
+
+
+def hacked(command):
+    HACK_TRIES[0] += 1
+    if HACK_TRIES[0] in (1, 3, 4):
+        log(f"TEST BUILD: xcodebuild run {HACK_TRIES[0]} is sent to a device that does not exist")
+        return ["id=00000000-0000-0000-0000-000000000000" if part.startswith("id=") else part
+                for part in command]
+    return command
+
+
+def device_not_found(output):
+    """What xcodebuild wrote when it did not find the simulator it was to
+    build for: the line that says so and the one that says why. Nothing
+    when its complaint was another."""
+    lines = [line.strip() for line in output.splitlines()]
+    for at, line in enumerate(lines):
+        if NO_DEVICE.search(line):
+            why = [later for later in lines[at + 1:] if later.startswith("The requested device")]
+            return [said[:300] for said in [line.rstrip(":")] + why[:1]]
+    return []
 
 
 class Rebuild:
@@ -1405,6 +1446,8 @@ class Rebuild:
         self.stage = ""
         self.seconds = 0.0
         self.errors = []
+        # Whether the last failure was the Mac's doing and not the code's.
+        self.mac = False
         # The commit the app on the simulator was built from: at first the
         # one the session was started with.
         self.built = self.commit()
@@ -1434,6 +1477,7 @@ class Rebuild:
                 "stage": self.stage,
                 "seconds": self.seconds,
                 "errors": list(self.errors),
+                "mac": self.mac,
                 "did": self.did,
             }
 
@@ -1444,16 +1488,17 @@ class Rebuild:
             began = time.time()
             try:
                 self.build()
-                state, errors = "ok", []
+                state, errors, mac = "ok", [], False
             except BuildFailed as failure:
-                state, errors = "failed", failure.lines
+                state, errors, mac = "failed", failure.lines, failure.mac
             except Exception as error:
-                state, errors = "failed", [str(error)[:300]]
+                state, errors, mac = "failed", [str(error)[:300]], False
             log(f"rebuild {covering}: {state} after {time.time() - began:.1f} s")
             with self.lock:
                 self.seconds = round(time.time() - began, 1)
                 self.finished = covering
                 self.errors = errors
+                self.mac = mac
                 if self.asked == covering:
                     self.state = state
                     self.stage = ""
@@ -1475,7 +1520,8 @@ class Rebuild:
         except subprocess.TimeoutExpired:
             raise BuildFailed([f"{stage} took longer than {timeout} seconds"])
         if done.returncode != 0:
-            raise BuildFailed(why_it_failed(done.stdout + "\n" + done.stderr))
+            output = done.stdout + "\n" + done.stderr
+            raise BuildFailed(why_it_failed(output), output)
         return done.stdout
 
     def build(self):
@@ -1506,15 +1552,7 @@ class Rebuild:
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
         if not projects:
             raise BuildFailed(["no Xcode project was found in the repository root"])
-        self.step(
-            "Compiling",
-            [
-                "xcodebuild", "-project", projects[0], "-scheme", SCHEME,
-                "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
-                "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
-            ],
-            900,
-        )
+        self.compile(projects[0])
         apps = sorted(glob.glob(os.path.join(
             WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
         if not apps:
@@ -1524,6 +1562,41 @@ class Rebuild:
         self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 120)
         APP.launched(bundle, self.step("Launching", APP.launching(bundle), 60))
         self.built, self.did = commit, "built"
+
+    def compile(self, project):
+        """Builds the app for the session's simulator.
+
+        On a busy Mac xcodebuild does not always find that simulator, though
+        the app is running on it: the simulator's service did not answer in
+        time. That says nothing about the code. It is given longer to find
+        it than it takes by itself, and tried once more when it still does
+        not; when that fails the same way, the rebuild is reported as the
+        Mac's failure and not as a change that does not build."""
+        command = [
+            "xcodebuild", "-project", project, "-scheme", SCHEME,
+            "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
+            "-destination-timeout", str(DEVICE_WAIT),
+            "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
+        ]
+        try:
+            return self.step("Compiling", hacked(command), 900)
+        except BuildFailed as failure:
+            if not device_not_found(failure.output):
+                raise
+            # What it lists as available tells a service that did not
+            # answer (nothing but placeholders) from a device that is gone.
+            log("rebuild: xcodebuild did not find the simulator and is tried once more. It wrote:")
+            for line in [line.strip() for line in failure.output.splitlines() if line.strip()][:12]:
+                log("  " + line[:200])
+        time.sleep(DEVICE_PAUSE)
+        try:
+            return self.step("Compiling, a second time", hacked(command), 900)
+        except BuildFailed as failure:
+            said = device_not_found(failure.output)
+            if not said:
+                raise
+            said.append("xcodebuild was run two times and did not find the simulator either time.")
+            raise BuildFailed(said, failure.output, mac=True)
 
     def commit(self):
         """The commit that is checked out, or nothing when git cannot say."""
