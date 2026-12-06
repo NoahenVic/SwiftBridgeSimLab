@@ -190,30 +190,44 @@ jobs:
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
             command -v cloudflared > /dev/null || brew install cloudflared || true
             # Cloudflare sometimes refuses a new tunnel because too many were
-            # asked for from this network. That passes, so try a few times.
-            for try in 1 2 3 4 5; do
-              nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 \
-                > "$RUNNER_TEMP/tunnel.log" 2>&1 &
-              TUNNEL=$!
-              URL=""
-              for attempt in $(seq 1 30); do
-                URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
-                if [ -n "$URL" ] || ! kill -0 "$TUNNEL" 2> /dev/null; then
+            # asked for from this network (it answers 429). That passes
+            # within minutes. By the time the tunnel is needed the app has
+            # been built and the simulator booted, which is worth a wait: so
+            # the tries go on for twelve minutes, a minute apart at most,
+            # and not, as before, for the four minutes that five tries took,
+            # which were over before the session was ready to use them.
+            (
+              GIVE_UP=$(( $(date +%s) + 720 ))
+              try=0
+              while :; do
+                try=$(( try + 1 ))
+                nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 \
+                  > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+                TUNNEL=$!
+                URL=""
+                for attempt in $(seq 1 30); do
+                  URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
+                  if [ -n "$URL" ] || ! kill -0 "$TUNNEL" 2> /dev/null; then
+                    break
+                  fi
+                  sleep 1
+                done
+                if [ -n "$URL" ]; then
+                  echo "$URL" > "$RUNNER_TEMP/tunnel.url"
                   break
                 fi
-                sleep 1
+                kill "$TUNNEL" 2> /dev/null || true
+                echo "The tunnel did not open (attempt $try)"
+                PAUSE=$(( try * 15 ))
+                if [ "$PAUSE" -gt 60 ]; then PAUSE=60; fi
+                if [ $(( $(date +%s) + PAUSE )) -ge "$GIVE_UP" ]; then
+                  break
+                fi
+                sleep "$PAUSE"
               done
-              if [ -n "$URL" ]; then
-                echo "$URL" > "$RUNNER_TEMP/tunnel.url"
-                break
-              fi
-              kill "$TUNNEL" 2> /dev/null || true
-              echo "The tunnel did not open (attempt $try of 5)"
-              if [ "$try" -lt 5 ]; then
-                sleep $(( try * 15 ))
-              fi
-            done
-            [ -f "$RUNNER_TEMP/tunnel.url" ] || touch "$RUNNER_TEMP/tunnel.failed"
+              [ -f "$RUNNER_TEMP/tunnel.url" ] || touch "$RUNNER_TEMP/tunnel.failed"
+            ) &
+            # Not held up by the tunnel: the video waits for this.
             command -v ffmpeg > /dev/null || brew install ffmpeg || true
             touch "$RUNNER_TEMP/tools.done"
           ) > "$RUNNER_TEMP/tools.log" 2>&1 &
@@ -418,10 +432,15 @@ jobs:
           if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
           if [ "$MINUTES" -gt 30 ]; then MINUTES=30; fi
 
-          # The tunnel was started in the background a while ago.
-          for attempt in $(seq 1 300); do
+          # The tunnel was started in the background a while ago. Where
+          # Cloudflare keeps refusing it, the tries end by themselves, with
+          # one of these two files.
+          for attempt in $(seq 1 800); do
             if [ -f "$RUNNER_TEMP/tunnel.url" ] || [ -f "$RUNNER_TEMP/tunnel.failed" ]; then
               break
+            fi
+            if [ "$attempt" -eq 10 ]; then
+              echo "Cloudflare has not opened the tunnel yet; still asking"
             fi
             sleep 1
           done
