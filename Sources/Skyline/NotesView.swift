@@ -82,7 +82,7 @@ struct NotesView: View {
                         VStack(spacing: 10) {
                             Image(systemName: "note.text")
                                 .font(.largeTitle)
-                            Text("Not a note yet")
+                            Text("Nothing written down yet")
                                 .font(.headline)
                             Text("Type a note and tap Add.")
                                 .font(.subheadline)
