@@ -1,8 +1,9 @@
 name: Crash probe
 
-# Where does macOS put its report when an app on the simulator crashes, how
-# long after the crash, and what does the report look like? And how does the
-# device list a running app?
+# An app that crashes on the simulator while its screen is up, as on a tap:
+# when does macOS write its report, and what is the Mac doing until then?
+# In two sessions the report of such a crash had not come after minutes,
+# while that of a crash at launch came in 16 seconds.
 
 on:
   push:
@@ -13,128 +14,97 @@ permissions:
 
 jobs:
   probe:
-    name: Crash an app on the simulator
+    name: Crash the trial app on the simulator
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Check out source
+      - name: Check out the trial app
         uses: actions/checkout@v4
+        with:
+          ref: agent-trial
 
-      - name: Build a small app that crashes
+      - name: Build, boot, install
         run: |
-          mkdir -p Probe.app
-          cat > main.swift <<'SWIFT'
-          import Foundation
-          print("probe: started")
-          if ProcessInfo.processInfo.environment["PROBE_CRASH"] == "1" {
-              Thread.sleep(forTimeInterval: 2)
-              fatalError("the probe was told to crash")
-          }
-          Thread.sleep(forTimeInterval: 600)
-          SWIFT
-          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-          ARCH=$(uname -m)
-          xcrun swiftc -sdk "$SDK" -target "$ARCH-apple-ios17.0-simulator" main.swift -o Probe.app/Probe
-          cat > Probe.app/Info.plist <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleIdentifier</key><string>dev.swiftbridge.crashprobe</string>
-            <key>CFBundleExecutable</key><string>Probe</string>
-            <key>CFBundleName</key><string>Probe</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>MinimumOSVersion</key><string>17.0</string>
-            <key>UIDeviceFamily</key><array><integer>1</integer></array>
-            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
-          </dict>
-          </plist>
-          PLIST
-          ls -la Probe.app
-
-      - name: Boot a simulator
-        run: |
+          command -v xcodegen > /dev/null || brew install xcodegen
+          xcodegen generate > /dev/null
           UDID=$(xcrun simctl list devices available -j | jq -r '
             [ .devices | to_entries | map(select(.key | test("SimRuntime\\.iOS-")))
               | sort_by(.key | [scan("[0-9]+") | tonumber]) | reverse
               | .[] | .value[] | select(.isAvailable) | select(.name | test("^iPhone [0-9]+ Pro$")) | .udid ] | first')
           echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+          xcodebuild -project "$PROJECT" -scheme Skyline -configuration Debug \
+            -destination "id=$UDID" -derivedDataPath build -quiet CODE_SIGNING_ALLOWED=NO build
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b > /dev/null
-          echo "booted $UDID"
-
-      - name: What the report folders hold before
-        run: |
-          ls -la ~/Library/Logs/DiagnosticReports 2>&1 | head -30 || true
+          APP=$(find "build/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
+          xcrun simctl install "$UDID" "$APP"
+          echo "BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")" >> "$GITHUB_ENV"
+          defaults write com.apple.CrashReporter DialogType none || true
+          open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
+          sleep 20
           touch "$RUNNER_TEMP/marker"
 
-      - name: Run the app, and see how the device lists it
+      - name: Crash it with its screen up, three times
         run: |
-          xcrun simctl install "$SIM_UDID" Probe.app
-          OUT=$(SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl launch \
-            --stdout="$RUNNER_TEMP/probe.out" --stderr="$RUNNER_TEMP/probe.err" "$SIM_UDID" dev.swiftbridge.crashprobe)
-          echo "launch printed: $OUT"
-          PID=${OUT##*: }
-          sleep 2
-          echo "--- is that a process of the Mac?"
-          ps -p "$PID" -o pid,ppid,comm || echo "no such process"
-          echo "--- the device's jobs that are apps"
-          xcrun simctl spawn "$SIM_UDID" launchctl list | head -3
-          xcrun simctl spawn "$SIM_UDID" launchctl list | grep -i "UIKitApplication\|crashprobe" || echo "none listed"
-          echo "--- what it printed, and where"
-          ls -la "$RUNNER_TEMP"/probe.* 2>&1 || true
-          cat "$RUNNER_TEMP/probe.out" 2>&1 || true
-          echo "--- ended by simctl"
-          xcrun simctl terminate "$SIM_UDID" dev.swiftbridge.crashprobe
-          sleep 1
-          ps -p "$PID" -o pid,comm || echo "the process is gone"
-          xcrun simctl spawn "$SIM_UDID" launchctl list | grep -i "crashprobe" || echo "no longer listed"
-
-      - name: Crash it, and look for the report
-        run: |
-          OUT=$(SIMCTL_CHILD_PROBE_CRASH=1 SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl launch \
-            --stdout="$RUNNER_TEMP/probe.out" --stderr="$RUNNER_TEMP/probe.err" "$SIM_UDID" dev.swiftbridge.crashprobe)
-          echo "launch printed: $OUT"
-          PID=${OUT##*: }
-          BEGAN=$(date +%s)
-          DEVICE="$HOME/Library/Developer/CoreSimulator/Devices/$SIM_UDID/data"
-          for wait in 3 2 3 4 6 8 12 20 30; do
-            sleep "$wait"
-            echo "=== $(( $(date +%s) - BEGAN )) s after the launch"
-            ps -p "$PID" -o pid,comm > /dev/null 2>&1 && echo "process there" || echo "process gone"
-            find ~/Library/Logs "$DEVICE/Library/Logs" /Library/Logs/DiagnosticReports \
-              -type f -newer "$RUNNER_TEMP/marker" 2> /dev/null | head -20
+          REPORTS="$HOME/Library/Logs/DiagnosticReports"
+          for round in 1 2 3; do
+            echo "##### crash $round"
+            : > "$RUNNER_TEMP/app.err"
+            OUT=$(SIMCTL_CHILD_SKYLINE_CRASH_AFTER=12 SIMCTL_CHILD_NSUnbufferedIO=YES xcrun simctl launch \
+              --terminate-running-process --stdout="$RUNNER_TEMP/app.out" --stderr="$RUNNER_TEMP/app.err" \
+              "$SIM_UDID" "$BUNDLE_ID")
+            PID=${OUT##*: }
+            echo "started as $PID"
+            # Wait for it to go.
+            for wait in $(seq 1 60); do
+              ps -p "$PID" > /dev/null 2>&1 || break
+              sleep 1
+            done
+            GONE=$(date +%s)
+            echo "gone after $wait s: $(tail -n 1 "$RUNNER_TEMP/app.err" | cut -c 1-200)"
+            BEFORE=$(ls "$REPORTS" 2> /dev/null | wc -l | tr -d ' ')
+            LIMIT=420
+            if [ "$round" != 1 ]; then LIMIT=120; fi
+            while [ $(( $(date +%s) - GONE )) -lt "$LIMIT" ]; do
+              NOW=$(ls "$REPORTS" 2> /dev/null | wc -l | tr -d ' ')
+              if [ "$NOW" != "$BEFORE" ] && ls "$REPORTS" | grep -q "Skyline.*ips"; then
+                COUNT=$(ls "$REPORTS" | grep -c "Skyline.*ips")
+                if [ "$COUNT" -ge "$round" ]; then
+                  echo "REPORT $round came $(( $(date +%s) - GONE )) s after the crash"
+                  break
+                fi
+              fi
+              echo "--- $(( $(date +%s) - GONE )) s after the crash, busiest:"
+              ps -Ao %cpu,comm -r | sed -n 2,5p | awk '{ n = split($2, parts, "/"); print "   " $1 "% " parts[n] }'
+              ls "$REPORTS" 2> /dev/null | sed 's/^/   file: /'
+              sleep 10
+            done
+            ls -la "$REPORTS" 2> /dev/null | tail -n +2 | sed 's/^/   /'
           done
-          echo "--- what it wrote as errors"
-          cat "$RUNNER_TEMP/probe.err" 2>&1 || true
-          echo "--- what it printed (kept from the first start too?)"
-          cat "$RUNNER_TEMP/probe.out" 2>&1 || true
 
-      - name: The report
+      - name: The reports
         if: always()
         run: |
-          DEVICE="$HOME/Library/Developer/CoreSimulator/Devices/$SIM_UDID/data"
-          for file in $(find ~/Library/Logs "$DEVICE/Library/Logs" /Library/Logs/DiagnosticReports \
-              -type f -newer "$RUNNER_TEMP/marker" \( -name "*.ips" -o -name "*.crash" \) 2> /dev/null | head -3); do
+          REPORTS="$HOME/Library/Logs/DiagnosticReports"
+          ls -la "$REPORTS" || true
+          find ~/Library/Logs /Library/Logs -type f -newer "$RUNNER_TEMP/marker" 2> /dev/null | grep -v CoreSimulator | head -20
+          for file in "$REPORTS"/*; do
+            [ -f "$file" ] || continue
             echo "=== $file"
-            head -n 1 "$file" | cut -c 1-1200
-            echo "--- the report's parts"
+            head -n 1 "$file" | cut -c 1-400
             tail -n +2 "$file" | python3 -c '
           import json, sys
           report = json.load(sys.stdin)
-          print(sorted(report))
-          for key in ("pid", "exception", "termination", "asi", "faultingThread", "procName", "procPath"):
-              print(key, "=", json.dumps(report.get(key))[:600])
+          print("pid", report.get("pid"), "exception", json.dumps(report.get("exception"))[:200])
+          print("asi", json.dumps(report.get("asi"))[:300])
           threads = report.get("threads") or []
           crashed = next((t for t in threads if t.get("triggered")), {})
-          print("frames of the thread that crashed:")
-          for frame in (crashed.get("frames") or [])[:8]:
-              print("  ", json.dumps(frame))
-          print("images:", [image.get("name") for image in (report.get("usedImages") or [])[:6]])
+          images = report.get("usedImages") or []
+          for frame in (crashed.get("frames") or [])[:10]:
+              image = images[frame["imageIndex"]].get("name") if frame.get("imageIndex", -1) < len(images) else "?"
+              print("  ", image, frame.get("symbol"), frame.get("sourceFile"), frame.get("sourceLine"))
           ' || true
           done
-          echo "--- crash reporting on this Mac"
-          defaults read com.apple.CrashReporter 2>&1 | head -5 || true
-          launchctl list | grep -i "reportcrash\|osanalytics" || true
+          echo "--- what the crash reporter logged"
+          log show --last 12m --style compact --predicate 'process == "ReportCrash" OR process == "osanalyticshelper" OR process == "analyticsd"' 2> /dev/null | tail -n 40 | cut -c 1-300 || true
