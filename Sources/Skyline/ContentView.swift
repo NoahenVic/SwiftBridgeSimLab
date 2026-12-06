@@ -20,7 +20,7 @@ struct ContentView: View {
     }
 }
 
-/// The four tabs. On iOS 26 the tab bar is Liquid Glass by itself.
+/// The five tabs. On iOS 26 the tab bar is Liquid Glass by itself.
 struct MainView: View {
     var body: some View {
         TabView {
@@ -30,6 +30,8 @@ struct MainView: View {
                 .tabItem { Label("Commands", systemImage: "terminal.fill") }
             MascotLabView()
                 .tabItem { Label("Mascot", systemImage: "wind") }
+            NotesView()
+                .tabItem { Label("Notes", systemImage: "note.text") }
             YouView()
                 .tabItem { Label("You", systemImage: "person.fill") }
         }
