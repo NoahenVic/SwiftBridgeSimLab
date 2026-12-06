@@ -68,7 +68,10 @@ APP_OUT, APP_ERR = os.path.join(APP_FILES, "app.out"), os.path.join(APP_FILES, "
 # Where macOS writes down why a program stopped.
 CRASH_REPORTS = os.path.expanduser("~/Library/Logs/DiagnosticReports")
 # The most of what the app printed that is handed out at once, in characters.
-APP_TAIL = 12000
+APP_TAIL = 60000
+# What a line that says why the app gave up has in it: Swift's fatal errors
+# and failed checks, and an exception nobody caught.
+LAST_WORDS = re.compile(r"Fatal error|Precondition failed|Assertion failed|uncaught exception")
 # An app started from here writes what it prints as it prints it, as under
 # Xcode. Otherwise `print` waits in a buffer until that is full, and what
 # was printed before a crash is lost. Its log messages are written to its
@@ -477,24 +480,32 @@ def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected
     return entry
 
 
-def under_the_tab_bar(listed, bounds):
+def under_the_tab_bar(listed, bounds, known=None):
     """Looks after what lies behind a tab bar at the bottom of the screen. A
     list scrolls on behind the bar, and a touch on the middle of a row there
     lands on the bar: a tab is opened and the row is not.
 
     An element of which enough shows above the bar is touched there. One of
     which too little shows is marked as covered. `bounds` is the screen's
-    (left, top, right, bottom), in the unit the elements are listed in."""
+    (left, top, right, bottom), in the unit the elements are listed in.
+
+    Returns where the bar begins and how tall its tabs are, or nothing when
+    the list has no bar. `known` is such an answer from an earlier list, to
+    go by when this one has no tabs: a list that was cut short for time
+    leaves out what comes last, and the tabs do."""
     tabs = [entry for entry in listed if entry["kind"] == "tab"]
-    if len(tabs) < 2:
-        return
-    top, bottom = min(tab["y"] for tab in tabs), max(tab["y"] + tab["height"] for tab in tabs)
-    if (top + bottom) / 2 < (bounds[1] + bounds[3]) / 2:
-        return  # a bar at the top covers nothing that scrolls behind it
-    tall = bottom - top
+    if len(tabs) >= 2:
+        top, bottom = min(tab["y"] for tab in tabs), max(tab["y"] + tab["height"] for tab in tabs)
+        if (top + bottom) / 2 < (bounds[1] + bounds[3]) / 2:
+            return None  # a bar at the top covers nothing that scrolls behind it
+        tall = bottom - top
+        edge = top - tall * TAB_BAR_MARGIN
+    elif known and not tabs:
+        edge, tall = known
+    else:
+        return None
     # The bar is as wide as the screen, whatever it draws of itself, and
     # nothing below it can be touched either.
-    edge = top - tall * TAB_BAR_MARGIN
     for entry in listed:
         if entry["kind"] == "tab":
             continue
@@ -507,6 +518,7 @@ def under_the_tab_bar(listed, bounds):
             entry["touch_x"], entry["touch_y"] = round(x, 4), round(entry["y"] + showing / 2, 4)
         else:
             entry["covered"] = True
+    return edge, tall
 
 
 def alive(pid):
@@ -548,7 +560,14 @@ class App:
         return int(found.group(1)) if found else None
 
     def launching(self, bundle):
-        """The command that starts the app, a running copy of it ended first."""
+        """The command that starts the app, a running copy of it ended
+        first. What an earlier start printed is thrown away: the files are
+        added to, not begun again, by each start."""
+        for path in (APP_OUT, APP_ERR):
+            try:
+                open(path, "w").close()
+            except OSError:
+                pass
         return [
             "xcrun", "simctl", "launch", "--terminate-running-process",
             f"--stdout={APP_OUT}", f"--stderr={APP_ERR}", SIM_UDID, bundle,
@@ -679,6 +698,16 @@ class App:
         return None
 
     @staticmethod
+    def last_words(errors):
+        """The line in which the app said why it gave up, from what it
+        wrote as errors. The simulator's crash report leaves it out."""
+        for line in reversed(errors.splitlines()):
+            if LAST_WORDS.search(line):
+                # As a log message it has the time and the process before it.
+                return re.sub(r"^\d{4}-\d\d-\d\d \S+ \S+\[\d+:\d+\] ", "", line.strip())[:400]
+        return None
+
+    @staticmethod
     def in_short(header, report):
         """What a crash report says that explains the crash: what kind it
         was, what the program said as it stopped, and where it was."""
@@ -728,15 +757,20 @@ class App:
         return [line[:300] for line in lines]
 
     def report(self):
-        runs = self.running(wait=True)
+        runs = self.running()
         with self.lock:
             watched = self.watched
+        errors, crash = App.tail(APP_ERR), self.crash()
+        if crash:
+            words = App.last_words(errors)
+            if words and words not in crash["said"]:
+                crash["said"].insert(0, words)
         return {
             "running": runs,
             "watched": watched,
             "output": App.tail(APP_OUT),
-            "errors": App.tail(APP_ERR),
-            "crash": self.crash(),
+            "errors": errors,
+            "crash": crash,
         }
 
 
@@ -795,6 +829,9 @@ class Window:
         # When it was first asked to, and when the simulator was last touched.
         self.asked_at = None
         self.touched_at = 0.0
+        # Where the tab bar began in the last whole list of the screen, and
+        # how tall its tabs were, when it had one.
+        self.bar = None
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -1005,8 +1042,13 @@ class Window:
             )
             if entry:
                 listed.append(entry)
-        under_the_tab_bar(listed, (left, top, left + width, top + height))
-        found = {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
+        # A list that was cut short may have lost its tabs, which come
+        # last. The bar of the last whole list is gone by then.
+        cut = bool(seen.get("cut"))
+        bar = under_the_tab_bar(listed, (left, top, left + width, top + height), self.bar if cut else None)
+        if not cut:
+            self.bar = bar
+        found = {"elements": listed[:MAX_ELEMENTS], "more": cut or len(listed) > MAX_ELEMENTS}
         if silent_for is not None:
             # Nothing is listed, and whether that is the screen or the device
             # cannot be told from here.
@@ -1385,7 +1427,7 @@ class Rebuild:
         self.did = ""
         if commit and commit == self.built:
             # Unless the app has stopped: then it is started again as it is.
-            if APP.bundle and APP.running(wait=True) is False:
+            if APP.bundle and APP.running() is False:
                 log("rebuild: this code is installed and the app has stopped; starting it again")
                 APP.launched(APP.bundle, self.step("Launching", APP.launching(APP.bundle), 60))
                 self.did = "started"

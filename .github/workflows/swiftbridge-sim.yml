@@ -185,6 +185,8 @@ jobs:
           # What the app prints is kept, for whoever asks why it misbehaves.
           # It is written as it is printed, as under Xcode, and not when a
           # buffer is full, which a crash would never let it become.
+          : > "$RUNNER_TEMP/app.out"
+          : > "$RUNNER_TEMP/app.err"
           LAUNCHED=$(SIMCTL_CHILD_NSUnbufferedIO=YES SIMCTL_CHILD_OS_ACTIVITY_DT_MODE=YES \
             xcrun simctl launch --stdout="$RUNNER_TEMP/app.out" --stderr="$RUNNER_TEMP/app.err" \
             "$SIM_UDID" "$BUNDLE_ID")
