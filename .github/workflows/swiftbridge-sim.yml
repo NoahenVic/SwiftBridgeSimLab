@@ -52,6 +52,72 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      # The tunnel and the video encoder come from Homebrew, which installs
+      # them in half a minute when nothing else is going on. Beside the
+      # compile and the simulator's boot, as it used to run, it took six
+      # minutes over the encoder and held the other two up: with three cores
+      # to share, sessions opened in about 8 minutes, and in under 6 without
+      # it. So it goes first and alone. What it installed is also kept from
+      # one session to the next, for as long as the runner's image stays the
+      # same, and is then back in a few seconds.
+      - name: Look up the runner
+        id: runner
+        run: echo "image=${ImageOS:-own}-${ImageVersion:-0}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the session's tools
+        id: tools
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/swiftbridge-tools
+          key: swiftbridge-tools-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner.outputs.image }}
+
+      - name: Install the session's tools
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          PREFIX=$(brew --prefix)
+          KEPT="$RUNNER_TEMP/swiftbridge-tools"
+          usable() {
+            cloudflared --version > /dev/null 2>&1 && ffmpeg -version > /dev/null 2>&1
+          }
+          # Kept from an earlier session: put back where Homebrew had it.
+          # Each program is reached through Homebrew's own link to it, and
+          # finds its libraries the same way.
+          if [ -f "$KEPT/tools.tar" ] && ! usable; then
+            tar -xf "$KEPT/tools.tar" -C "$PREFIX" || true
+            for tool in cloudflared ffmpeg; do
+              if [ -x "$PREFIX/opt/$tool/bin/$tool" ] && ! command -v "$tool" > /dev/null; then
+                ln -sf "$PREFIX/opt/$tool/bin/$tool" "$PREFIX/bin/$tool"
+              fi
+            done
+            if usable; then
+              echo "Using the tools kept from an earlier session"
+            else
+              echo "The tools kept from an earlier session do not run on this Mac"
+              rm -f "$PREFIX/bin/cloudflared" "$PREFIX/bin/ffmpeg"
+              brew reinstall cloudflared ffmpeg || true
+            fi
+          fi
+          if ! usable; then
+            ls "$PREFIX/Cellar" 2> /dev/null | sort > "$RUNNER_TEMP/kegs.before"
+            # A session without them still opens: the steps further on try
+            # again, and say what is missing.
+            command -v cloudflared > /dev/null || brew install cloudflared || true
+            command -v ffmpeg > /dev/null || brew install ffmpeg || true
+            # What Homebrew added is packed for the next session.
+            if usable && [ ! -f "$KEPT/tools.tar" ]; then
+              ls "$PREFIX/Cellar" | sort > "$RUNNER_TEMP/kegs.after"
+              NEW=$(comm -13 "$RUNNER_TEMP/kegs.before" "$RUNNER_TEMP/kegs.after")
+              if [ -n "$NEW" ]; then
+                mkdir -p "$KEPT"
+                ( cd "$PREFIX" && tar -cf "$KEPT/tools.part" \
+                    $(for keg in $NEW; do echo "Cellar/$keg"; [ -e "opt/$keg" ] && echo "opt/$keg"; done) ) \
+                  && mv "$KEPT/tools.part" "$KEPT/tools.tar" \
+                  && echo "packed=true" >> "$GITHUB_ENV" \
+                  && echo "Packed $(echo "$NEW" | wc -l | tr -d ' ') of Homebrew's packages for the next session"
+              fi
+            fi
+          fi
+
       - name: Generate Xcode project
         run: |
           if [ -f project.yml ]; then
@@ -116,7 +182,8 @@ jobs:
             touch "$RUNNER_TEMP/helper.done"
           ) > "$RUNNER_TEMP/helper.log" 2>&1 &
 
-          # The tunnel, then the video encoder. They go one after the other,
+          # The tunnel. Its program and the video encoder are there by now;
+          # where they are not, they are installed here, one after the other,
           # because Homebrew refuses to run twice at once. The tunnel leads
           # to a port that nothing listens on until the session opens.
           (
@@ -416,6 +483,14 @@ jobs:
             sleep 2
           done
           echo "Session ended"
+
+      # After the session, so that nobody waits for it.
+      - name: Keep the session's tools
+        if: always() && env.packed == 'true' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/swiftbridge-tools
+          key: swiftbridge-tools-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner.outputs.image }}
 
       - name: Show agent log
         if: always()
