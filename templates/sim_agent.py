@@ -632,10 +632,33 @@ class Window:
         """Everything macOS accessibility says is in the Simulator's window,
         in the order it is met, each with how deep it lies."""
         with self.reading:
-            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
+            found = subprocess.run(
+                [HELPER, "elements"], capture_output=True, timeout=25, env=dict(os.environ, SIM_PROBE="1")
+            )
         if found.returncode != 0:
             raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
-        return json.loads(found.stdout)
+        seen = json.loads(found.stdout)
+        for element in seen["elements"]:
+            if "probe" in element:
+                log("PROBE " + json.dumps({
+                    "label": element["label"], "value": element["value"], "role": element["role"],
+                    "probe": element.pop("probe"),
+                }, sort_keys=True))
+        if not getattr(self, "explored", False):
+            self.explored = True
+            for command in (
+                ["xcrun", "simctl", "help", "launch"],
+                ["bash", "-c", "ls -la ~/Library/Logs/DiagnosticReports 2>&1 | tail -15"],
+                ["bash", "-c", "ls ~/Library/Developer/CoreSimulator/Devices/$SIM_UDID/data/Library/Logs 2>&1 | tail -15"],
+                ["bash", "-c", "ls $RUNNER_TEMP 2>&1 | tail -40"],
+            ):
+                try:
+                    out = subprocess.run(command, capture_output=True, timeout=20)
+                    said = (out.stdout + out.stderr).decode("utf-8", "replace")
+                    log("EXPLORE " + " ".join(command) + "\n" + said[-3500:])
+                except Exception as error:
+                    log("EXPLORE failed " + " ".join(command) + ": " + str(error))
+        return seen
 
     def elements(self):
         """What is on the device's screen, by name: each element that has a
