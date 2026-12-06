@@ -1,0 +1,1506 @@
+#!/usr/bin/env python3
+"""SwiftBridge simulator agent.
+
+Runs on the macOS runner next to the iOS Simulator. It gives the SwiftBridge
+CLI a small HTTP API for seeing the simulator's screen and sending it touches,
+and refuses every request that does not carry the session's secret token.
+
+There are two ways of reaching the simulator, and the workflow picks one:
+
+- "window": the Mac's screen is recorded where the Simulator's own window
+  is, and the window is driven with the mouse and keyboard, as a person at
+  that Mac would. This is the fast way: video at up to 60 frames a second,
+  and touches that land at once.
+- "webdriver": WebDriverAgent supplies the pictures and the touches. It is
+  slower, and is used when macOS does not allow the first way.
+
+Either way the screen is offered as H.264 video pushed over a WebSocket, with
+single pictures for a viewer that cannot play it. Only public tools are used,
+so none of this depends on the insides of Xcode.
+
+Apart from ffmpeg and the screen helper, only the Python standard library is
+needed.
+"""
+
+import base64
+import glob
+import hashlib
+import hmac
+import json
+import os
+import plistlib
+import queue
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+PORT = 8787
+WDA = "http://127.0.0.1:8100"
+MJPEG = "http://127.0.0.1:9100"
+
+TOKEN = os.environ.get("SESSION_TOKEN", "")
+# Creating this file tells the workflow to end the session.
+STOP_FILE = os.environ.get("STOP_FILE", "/tmp/swiftbridge-stop")
+SESSION_ENDS = float(os.environ.get("SESSION_ENDS", "0"))
+
+# How the simulator is reached, and the helper that the "window" way uses.
+ROUTE = os.environ.get("SCREEN_ROUTE", "webdriver")
+HELPER = os.environ.get("SCREEN_HELPER", "")
+
+# Where the project was checked out, and what the workflow built from it.
+WORKSPACE = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+BRANCH = os.environ.get("GITHUB_REF_NAME", "")
+SCHEME = os.environ.get("SCHEME", "")
+SIM_UDID = os.environ.get("SIM_UDID", "")
+
+# With nobody connected for this long, the session ends to save runner time.
+IDLE_SECONDS = 180
+MAX_BODY = 4096
+MAX_TEXT = 200
+MAX_COORDINATE = 10000
+
+# The most frames a second the window is recorded at.
+WINDOW_RATE = 60
+# The video's frame rate when the pictures come from WebDriverAgent.
+FRAME_RATE = 30
+# How WebDriverAgent captures the screen to begin with: the frames a second
+# it aims for, each picture's size as a percentage, and its JPEG quality.
+# Half-size pictures are light enough to send one at a time.
+CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
+# How it captures once the video is running. Asking WebDriverAgent for
+# full-size pictures skips its own resizing, which was measured to be the
+# slow part: it held the stream to 11-22 frames a second and stalled it
+# every 20 seconds or so. Full size gave a steady 20-27, and the encoder
+# shrinks the pictures instead.
+VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
+# Video frames a viewer may fall behind before it is cut off to reconnect.
+VIEWER_BACKLOG = 240
+# The shortest a press may last. A press and release in the same instant,
+# as a script or a very quick click makes, goes unnoticed by iOS.
+SHORTEST_PRESS = 0.05
+# With the encoder silent for this long, what it has sent is a whole frame.
+QUIET = 0.02
+
+# The most elements of the screen that one answer lists, and the longest a
+# name or a value in it may be.
+MAX_ELEMENTS = 250
+MAX_NAME = 200
+# The longest an answer about the screen's elements waits for a device that
+# has not described its screen yet. The CLI gives up on a call after 25
+# seconds, and one reading can take 7.
+ELEMENTS_WAIT = 14
+# How long after it was first asked a device is waited for to start describing
+# its screen. Measured: 9 seconds to a couple of minutes. After this long an
+# answer is given all the same. It says for how long the device has described
+# nothing, since that may be a screen without names or a device that has not
+# started.
+ELEMENTS_START = 90
+# The Simulator's own view of the device runs a little behind the device.
+# Asked right after a touch, it still describes the screen from before.
+ELEMENTS_SETTLE = 2.0
+# Kinds of element that are worth listing even without a name, because they
+# can be touched.
+TOUCHED = {
+    "button", "link", "text field", "secure text field", "search field", "text area",
+    "switch", "toggle", "check box", "slider", "stepper", "picker", "picker wheel",
+    "pop up button", "menu button", "segmented control", "radio button", "tab", "cell",
+}
+# Kinds that only hold other elements. Their names say little, and a tap in
+# their middle lands on whatever happens to be there.
+HOLDERS = {
+    "application", "window", "group", "scroll area", "scroll view", "table",
+    "collection view", "list", "outline", "layout area", "split group", "tab group",
+    "tab bar", "navigation bar", "toolbar", "unknown",
+}
+# What macOS calls an element more exactly than by its role.
+SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle", "AXTabButton"}
+# What macOS calls the part of the Simulator's window that is the device's
+# screen. Everything the app shows lies inside it.
+DEVICE_SCREEN = "iOSContentGroup"
+# Kinds that go by a plainer name. The last two are what an element is
+# called that the app describes itself, such as a drawing with a label.
+KINDS = {"static text": "text", "generic element": "element", "other": "element", "tab button": "tab"}
+
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+# The start of a unit inside an H.264 stream, with the byte that says its kind.
+UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
+# The unit ffmpeg is told to put at the start of every frame.
+FRAME_START = b"\x00\x00\x01\x09"
+
+# macOS key codes for the keys that are not text.
+KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H = 36, 48, 51, 4
+KEYS_BY_CHARACTER = {"\n": KEY_RETURN, "\r": KEY_RETURN, "\t": KEY_TAB, "\b": KEY_DELETE}
+MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
+
+
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def wda(method, path, body=None, timeout=20):
+    """Calls WebDriverAgent and returns its JSON reply."""
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(
+        WDA + path,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read() or b"{}")
+
+
+class Frames:
+    """The newest picture of the screen, numbered so viewers can ask for the next."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.data = b""
+        self.kind = "image/jpeg"
+        self.number = 0
+        # When a viewer last asked for a picture.
+        self.wanted = 0.0
+
+    def put(self, data, kind="image/jpeg", encode=False):
+        with self.changed:
+            self.data, self.kind = data, kind
+            self.number += 1
+            self.changed.notify_all()
+        PICTURES.tick()
+        if encode and kind == "image/jpeg":
+            # The same pictures feed the video. If the encoder is behind,
+            # the oldest waiting picture makes way for this one.
+            try:
+                TO_ENCODE.put_nowait(data)
+            except queue.Full:
+                try:
+                    TO_ENCODE.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    TO_ENCODE.put_nowait(data)
+                except queue.Full:
+                    pass
+
+    def after(self, number, wait):
+        """Returns (number, kind, data) once a frame newer than `number` exists."""
+        with self.changed:
+            self.wanted = time.time()
+            if self.number <= number:
+                self.changed.wait(wait)
+            if self.number <= number:
+                return None
+            return self.number, self.kind, self.data
+
+
+class Rate:
+    """Counts how often something happens per second, over the last few seconds."""
+
+    WINDOW = 4.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.times = []
+
+    def tick(self):
+        now = time.time()
+        with self.lock:
+            self.times.append(now)
+            while self.times and self.times[0] < now - self.WINDOW:
+                self.times.pop(0)
+
+    def per_second(self):
+        now = time.time()
+        with self.lock:
+            recent = [t for t in self.times if t >= now - self.WINDOW]
+        return round(len(recent) / self.WINDOW, 1)
+
+
+class Viewer:
+    """One connection that is watching the video."""
+
+    def __init__(self):
+        self.waiting = queue.Queue(maxsize=VIEWER_BACKLOG)
+        self.dropped = False
+
+
+class Video:
+    """The H.264 stream, and who is watching it.
+
+    H.264 frames build on the frames before them, back to the last key frame.
+    So the frames since that key frame are kept, and a viewer that joins is
+    first sent those, which lets it start decoding straight away.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.group = []
+        self.codec = None
+        self.viewers = set()
+        self.began = time.time()
+        # Whether a first key frame has been seen since the stream began.
+        self.live = False
+
+    def restart(self):
+        """Forgets the stream so far, for when a new one begins with another
+        size. Whoever is watching is cut off and connects again."""
+        with self.lock:
+            self.group = []
+            self.codec = None
+            self.live = False
+            for viewer in self.viewers:
+                viewer.dropped = True
+            self.viewers = set()
+
+    def publish(self, frame):
+        """Takes one encoded frame and passes it to every viewer."""
+        key = False
+        for unit in UNIT_START.finditer(frame):
+            kind = unit.group(1)[0] & 0x1F
+            if kind == 7:
+                # The stream's settings: profile, constraints and level. The
+                # browser's decoder is configured with exactly these.
+                at = unit.end()
+                self.codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
+            elif kind == 5:
+                key = True
+
+        ENCODED.tick()
+        microseconds = int((time.time() - self.began) * 1_000_000)
+        message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
+        with self.lock:
+            if key:
+                if not self.live:
+                    self.live = True
+                    log("video is live")
+                self.group = []
+            elif not self.group:
+                return  # Nothing can be decoded before the first key frame.
+            self.group.append(message)
+            for viewer in list(self.viewers):
+                try:
+                    viewer.waiting.put_nowait(message)
+                except queue.Full:
+                    viewer.dropped = True
+                    self.viewers.discard(viewer)
+
+    def join(self):
+        viewer = Viewer()
+        with self.lock:
+            for message in self.group:
+                viewer.waiting.put_nowait(message)
+            self.viewers.add(viewer)
+        return viewer
+
+    def leave(self, viewer):
+        with self.lock:
+            self.viewers.discard(viewer)
+
+    def watched(self):
+        with self.lock:
+            return bool(self.viewers)
+
+
+def split_frames(stream):
+    """Cuts a piece of H.264 stream into whole frames.
+
+    Returns the complete frames and what is left over. A frame is known to be
+    complete once the start of the next one has arrived.
+    """
+    starts = []
+    at = stream.find(FRAME_START)
+    while at != -1:
+        # A start may be written with one more zero in front of it.
+        starts.append(at - 1 if at > 0 and stream[at - 1] == 0 else at)
+        at = stream.find(FRAME_START, at + len(FRAME_START))
+    if not starts:
+        return [], stream
+    frames = [stream[a:b] for a, b in zip(starts, starts[1:])]
+    return frames, stream[starts[-1]:]
+
+
+def publish_stream(pipe):
+    """Reads the encoder's H.264 stream until it ends, publishing each frame.
+
+    A frame is complete when the next one starts. On a still screen there is
+    no next one, so a frame also counts as complete once the encoder has been
+    silent for a moment; without that, the last change before the screen went
+    still would never be shown.
+    """
+    descriptor = pipe.fileno()
+    stream = b""
+    while True:
+        ready, _, _ = select.select([descriptor], [], [], QUIET if stream else None)
+        if not ready:
+            if stream.startswith((FRAME_START, b"\x00" + FRAME_START)):
+                VIDEO.publish(stream)
+            stream = b""
+            continue
+        piece = os.read(descriptor, 65536)
+        if not piece:
+            return
+        frames, stream = split_frames(stream + piece)
+        for frame in frames:
+            VIDEO.publish(frame)
+
+
+def encoder_command(source, key_every, bitrate=None):
+    """The ffmpeg command that turns `source` into an H.264 stream.
+
+    `bitrate` caps the stream, in kilobits a second. It may only be given for
+    a source with a steady frame rate. A screen recording stamps each frame
+    with the time it was taken, and from those the encoder works out an
+    absurd frame rate; with a cap it then allows each frame next to nothing
+    and every picture comes out flat grey.
+    """
+    cap = ["-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate // 2}k"] if bitrate else []
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
+        *source,
+        "-an", "-pix_fmt", "yuv420p",
+        # One picture in gives one frame out.
+        "-fps_mode", "passthrough",
+        # Tuned for delay, not file size: no frames held back to look ahead.
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-g", str(key_every), "-bf", "0",
+        "-crf", "25", *cap,
+        # Mark where every frame starts, and repeat the settings on key frames.
+        "-x264-params", "aud=1:repeat-headers=1",
+        "-flush_packets", "1", "-f", "h264", "pipe:1",
+    ]
+
+
+def wait_for_ffmpeg():
+    announced = False
+    while shutil.which("ffmpeg") is None:
+        if not announced:
+            log("waiting for ffmpeg; single pictures are served meanwhile")
+            announced = True
+        time.sleep(2)
+    log("ffmpeg found, starting the video")
+
+
+def fraction(value):
+    """A position inside the window, from 0 to 1."""
+    number = float(value)
+    if not 0 <= number <= 1:
+        raise ValueError("position out of range")
+    return number
+
+
+def coordinate(value):
+    number = float(value)
+    if not 0 <= number <= MAX_COORDINATE:
+        raise ValueError("coordinate out of range")
+    return number
+
+
+def kind_of(name):
+    """An element's kind in plain words. "AXStaticText", as macOS calls it,
+    and "XCUIElementTypeStaticText", as WebDriverAgent does, both become
+    "text"."""
+    for prefix in ("XCUIElementType", "AX"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower()
+    return KINDS.get(words, words)
+
+
+def flagged(value):
+    """Whether a yes-or-no fact about an element is a yes. WebDriverAgent
+    writes them as "1" and "0"."""
+    return value in (True, 1, "1", "true")
+
+
+def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected=False, focused=False):
+    """One element as it is listed, or nothing when it is not worth listing:
+    off the screen, or with neither a name nor a way to be touched.
+
+    `box` is (left, top, width, height) and `bounds` the screen's (left, top,
+    right, bottom), both in the unit that touches are sent in. What is listed
+    is the part of the element that is on the screen. `touch` is where the
+    element says a touch should land, which is passed on when it lies in
+    that part.
+    """
+    name = " ".join(str(name or "").split())[:MAX_NAME]
+    value = " ".join(str(value or "").split())[:MAX_NAME]
+    if kind in HOLDERS or not (name or value or kind in TOUCHED):
+        return None
+    if not name and kind == "text":
+        name, value = value, ""
+    if value == name:
+        value = ""
+    left, top = max(box[0], bounds[0]), max(box[1], bounds[1])
+    right, bottom = min(box[0] + box[2], bounds[2]), min(box[1] + box[3], bounds[3])
+    # What is left of it on the screen must be large enough to touch.
+    if right - left < (bounds[2] - bounds[0]) / 200 or bottom - top < (bounds[3] - bounds[1]) / 400:
+        return None
+    entry = {
+        "kind": kind, "label": name, "value": value,
+        "x": round(left, 4), "y": round(top, 4),
+        "width": round(right - left, 4), "height": round(bottom - top, 4),
+    }
+    if touch and left <= touch[0] <= right and top <= touch[1] <= bottom:
+        entry["touch_x"], entry["touch_y"] = round(touch[0], 4), round(touch[1], 4)
+    for flag, holds in (("disabled", disabled), ("selected", selected), ("focused", focused)):
+        if holds:
+            entry[flag] = True
+    return entry
+
+
+class NotYet(Exception):
+    """The device has not started describing its screen."""
+
+
+def device_part(everything):
+    """Picks the device's screen out of everything in the Simulator's window,
+    which also holds the window's own buttons and the device's side buttons.
+    Returns the screen and the elements on it.
+
+    `everything` lists the elements in the order they were met, each with how
+    deep it lies, so what is on the screen follows the screen itself for as
+    long as it lies deeper."""
+    for at, element in enumerate(everything):
+        if element["subrole"] == DEVICE_SCREEN and "x" in element:
+            inside = []
+            for inner in everything[at + 1:]:
+                if inner["depth"] <= element["depth"]:
+                    break
+                inside.append(inner)
+            return element, inside
+    raise RuntimeError("the Simulator's window shows no device")
+
+
+class Window:
+    """The simulator as its own window on the Mac's screen.
+
+    Positions are fractions of the window's picture, from 0 to 1, so they mean
+    the same whatever size the window or the video is.
+    """
+
+    mode = "window"
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.id = 0
+        # The part of the screen that is recorded: the window, as far as it
+        # is on the display.
+        self.left = 0
+        self.top = 0
+        self.width = 0
+        self.height = 0
+        self.capture = {"rate": WINDOW_RATE}
+        self.input = None
+        self.pressed_at = 0.0
+        # One reading of the screen's elements at a time.
+        self.reading = threading.Lock()
+        # Whether the device has described its screen yet. It starts doing
+        # so only once somebody asks, and the first answers are empty.
+        self.described = False
+        # Whether it was asked for so long without describing anything that
+        # answers are given all the same.
+        self.silent = False
+        # When it was first asked to, and when the simulator was last touched.
+        self.asked_at = None
+        self.touched_at = 0.0
+
+    def find(self):
+        """The window's number and the part of the display it covers, as
+        (number, left, top, width, height). Sizes are rounded down to the
+        even numbers that H.264 needs."""
+        found = subprocess.run(
+            [HELPER, "window"], capture_output=True, text=True, timeout=10
+        )
+        if found.returncode != 0:
+            raise RuntimeError(found.stderr.strip() or "the Simulator has no window")
+        number, x, y, width, height, across, down = (int(value) for value in found.stdout.split())
+        left, top = max(x, 0), max(y, 0)
+        right, bottom = min(x + width, across), min(y + height, down)
+        if right - left < 64 or bottom - top < 64:
+            raise RuntimeError("the Simulator's window is off the screen")
+        return number, left, top, (right - left) // 2 * 2, (bottom - top) // 2 * 2
+
+    def look(self):
+        found = self.find()
+        self.id, self.left, self.top, self.width, self.height = found
+        return found
+
+    def start(self):
+        self.look()
+
+    def run(self):
+        threading.Thread(target=self.record_forever, daemon=True).start()
+        threading.Thread(target=self.take_pictures, daemon=True).start()
+
+    # Seeing
+
+    def record_forever(self):
+        wait_for_ffmpeg()
+        while True:
+            try:
+                self.record()
+            except Exception as error:
+                log(f"recording stopped: {error}")
+            time.sleep(1)
+
+    def record(self):
+        """Records the window as video until the recording ends or the
+        window moves or changes size, as it does when the device is rotated."""
+        recording = self.look()
+        _, left, top, width, height = recording
+        source = [
+            "-f", "avfoundation", "-framerate", str(WINDOW_RATE), "-capture_cursor", "0",
+            "-pixel_format", "nv12", "-i", "Capture screen 0:none",
+            # Only the part of the screen where the window is.
+            "-vf", f"crop={width}:{height}:{left}:{top}",
+        ]
+        encoder = subprocess.Popen(
+            encoder_command(source, WINDOW_RATE * 2),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+        )
+        VIDEO.restart()
+        log(f"recording the window: {width}x{height} at {left},{top}")
+        threading.Thread(target=self.watch_window, args=(encoder, recording), daemon=True).start()
+        threading.Thread(target=self.pass_on_complaints, args=(encoder,), daemon=True).start()
+        try:
+            publish_stream(encoder.stdout)
+        finally:
+            try:
+                encoder.kill()
+            except OSError:
+                pass
+            log(f"the recording ended with code {encoder.wait()}")
+
+    def pass_on_complaints(self, encoder):
+        """Logs what ffmpeg says, leaving out what it repeats about the
+        runner's virtual hardware."""
+        seen = set()
+        for line in encoder.stderr:
+            text = line.decode("utf-8", "replace").strip()
+            if text and text not in seen and len(seen) < 20:
+                seen.add(text)
+                log(f"ffmpeg: {text[:200]}")
+
+    def watch_window(self, encoder, recording):
+        while encoder.poll() is None:
+            time.sleep(1)
+            try:
+                now = self.find()
+            except Exception:
+                continue
+            if now != recording:
+                log("the window changed, recording it again")
+                try:
+                    encoder.kill()
+                except OSError:
+                    pass
+                return
+
+    def take_pictures(self):
+        """Single pictures of the window, taken only while a viewer is asking
+        for them: before the video starts, or in a browser that cannot play it."""
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "window.jpg")
+            while True:
+                if time.time() - FRAMES.wanted > 3 or not self.id:
+                    time.sleep(0.2)
+                    continue
+                area = f"{self.left},{self.top},{self.width},{self.height}"
+                try:
+                    subprocess.run(
+                        ["screencapture", "-x", "-R", area, "-t", "jpg", target],
+                        check=True, capture_output=True, timeout=15,
+                    )
+                    with open(target, "rb") as file:
+                        FRAMES.put(file.read())
+                except Exception as error:
+                    log(f"picture failed: {error}")
+                    time.sleep(1)
+
+    # Reading
+
+    def read_window(self):
+        """Everything macOS accessibility says is in the Simulator's window,
+        in the order it is met, each with how deep it lies."""
+        with self.reading:
+            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
+        if found.returncode != 0:
+            raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
+        return json.loads(found.stdout)
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is as fractions of the picture.
+
+        The Simulator passes the device's accessibility on to the Mac, so the
+        helper reads it from the Simulator's window like any Mac app's."""
+        # An empty screen is asked about again. Between two screens of the
+        # app that is over in a moment. Before the device has ever described
+        # its screen it was measured at 9 seconds, and can be more.
+        began = time.time()
+        if self.asked_at is None:
+            self.asked_at = began
+        settling = self.touched_at + ELEMENTS_SETTLE - began
+        if settling > 0:
+            time.sleep(settling)
+        # A device that may be starting is given longer than one that has
+        # described a screen before, or that has been silent for so long that
+        # another few seconds are unlikely to change it.
+        starting = not self.described and not self.silent
+        until = began + (ELEMENTS_WAIT if starting else 5)
+        while True:
+            seen = self.read_window()
+            screen, inside = device_part(seen["elements"])
+            if inside or time.time() >= until:
+                break
+            time.sleep(1.5)
+        # For how long the device has described nothing, when it never has.
+        silent_for = None
+        if not self.described:
+            waited = time.time() - self.asked_at
+            if inside:
+                self.described = True
+                log(f"the device describes its screen, {waited:.0f} s after it was first asked")
+            elif waited < ELEMENTS_START:
+                raise NotYet()
+            else:
+                if not self.silent:
+                    log(f"the device described nothing in {waited:.0f} s; from here on that is what is answered")
+                self.silent = True
+                silent_for = int(waited)
+
+        across, down = max(self.width - 1, 1), max(self.height - 1, 1)
+
+        def placed(element):
+            """An element's box as fractions of the picture."""
+            return (
+                (element["x"] - self.left) / across, (element["y"] - self.top) / down,
+                element["width"] / across, element["height"] / down,
+            )
+
+        def touched(element):
+            """Where a touch on it should land, as fractions of the picture."""
+            if "touch_x" not in element:
+                return None
+            return (element["touch_x"] - self.left) / across, (element["touch_y"] - self.top) / down
+
+        left, top, width, height = placed(screen)
+        listed = []
+        for element in inside:
+            if "x" not in element:
+                continue
+            kind = kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"])
+            value, selected = element["value"], element.get("selected") is True
+            if kind == "tab":
+                # A tab says whether it is the open one as a 1 or a 0.
+                value, selected = "", selected or value == "1"
+            entry = listing(
+                kind, element["label"] or element["title"], value,
+                placed(element), (left, top, left + width, top + height),
+                touch=touched(element),
+                disabled=element.get("enabled") is False,
+                selected=selected,
+                focused=element.get("focused") is True,
+            )
+            if entry:
+                listed.append(entry)
+        found = {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
+        if silent_for is not None:
+            # Nothing is listed, and whether that is the screen or the device
+            # cannot be told from here.
+            found["silent"] = silent_for
+        return found
+
+    # Touching
+
+    def send(self, line):
+        """Hands one input command to the helper and waits for its answer."""
+        self.touched_at = time.time()
+        with self.lock:
+            if self.input is None or self.input.poll() is not None:
+                self.input = subprocess.Popen(
+                    [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    text=True, bufsize=1,
+                )
+            self.input.stdin.write(line + "\n")
+            self.input.stdin.flush()
+            if self.input.stdout.readline().strip() != "ok":
+                raise RuntimeError("the simulator did not accept that")
+
+    def mouse(self, verb, x, y):
+        """Sends the mouse to a place given as fractions of the picture."""
+        if verb == "down":
+            self.pressed_at = time.time()
+        elif verb == "up":
+            held = time.time() - self.pressed_at
+            if held < SHORTEST_PRESS:
+                time.sleep(SHORTEST_PRESS - held)
+        across = self.left + x * (self.width - 1)
+        down = self.top + y * (self.height - 1)
+        self.send(f"{verb} {across:.1f} {down:.1f}")
+
+    def tap(self, x, y):
+        self.mouse("down", x, y)
+        time.sleep(0.06)
+        self.mouse("up", x, y)
+
+    def swipe(self, x1, y1, x2, y2, milliseconds):
+        steps = max(2, milliseconds // 16)
+        self.mouse("down", x1, y1)
+        for step in range(1, steps + 1):
+            time.sleep(milliseconds / steps / 1000)
+            along = step / steps
+            self.mouse("move", x1 + (x2 - x1) * along, y1 + (y2 - y1) * along)
+        self.mouse("up", x2, y2)
+
+    def type(self, text):
+        """Types text, pressing the real keys for Return, Tab and Backspace."""
+        written = ""
+        for character in text:
+            code = KEYS_BY_CHARACTER.get(character)
+            if code is None:
+                written += character
+                continue
+            if written:
+                self.send("text " + base64.b64encode(written.encode()).decode())
+                written = ""
+            self.send(f"key {code}")
+        if written:
+            self.send("text " + base64.b64encode(written.encode()).decode())
+
+    def home(self):
+        self.send(f"key {KEY_H} cmd+shift")
+
+    def live(self, message):
+        """Acts on one message from the viewer's live input connection."""
+        parts = message.split(" ")
+        verb = parts[0]
+        if verb in ("d", "m", "u"):
+            name = {"d": "down", "m": "move", "u": "up"}[verb]
+            self.mouse(name, fraction(parts[1]), fraction(parts[2]))
+        elif verb == "t":
+            text = base64.b64decode(parts[1], validate=True).decode("utf-8")
+            if not 0 < len(text) <= MAX_TEXT:
+                raise ValueError("text must be 1 to 200 characters")
+            self.type(text)
+        elif verb == "k":
+            code = int(parts[1])
+            held = parts[2].split("+") if len(parts) > 2 and parts[2] else []
+            if not 0 <= code < 128 or not set(held) <= MODIFIERS:
+                raise ValueError("unknown key")
+            self.send(f"key {code} {'+'.join(held)}".strip())
+        elif verb == "h":
+            self.home()
+        elif verb != "p":  # "p" only keeps the connection open
+            raise ValueError("unknown input")
+
+
+class WebDriver:
+    """The simulator, as seen through WebDriverAgent. Positions are in the
+    device's own points."""
+
+    mode = "points"
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.session = None
+        self.width = 0
+        self.height = 0
+        self.capture = dict(CAPTURE)
+
+    def start(self):
+        # The session is deliberately not tied to the app. When it is,
+        # WebDriverAgent waits for the app to go quiet before every touch,
+        # which was measured at 15 to 20 seconds a tap.
+        reply = wda("POST", "/session", {"capabilities": {"alwaysMatch": {}}}, timeout=60)
+        value = reply.get("value") or {}
+        self.session = value.get("sessionId") or reply.get("sessionId")
+        if not self.session:
+            raise RuntimeError(f"WebDriverAgent gave no session: {reply}")
+
+        size = wda("GET", f"/session/{self.session}/window/size")["value"]
+        self.width, self.height = size["width"], size["height"]
+        try:
+            self.tune(self.capture)
+            # Touches should land at once, not after a pause.
+            self.post(
+                "/appium/settings",
+                {"settings": {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0}},
+            )
+        except Exception as error:  # The defaults still work.
+            log(f"could not tune WebDriverAgent: {error}")
+
+    def run(self):
+        threading.Thread(target=watch_screen, daemon=True).start()
+        threading.Thread(target=encode_pictures, daemon=True).start()
+
+    def tune(self, capture):
+        """Sets how WebDriverAgent captures the screen: the frames a second it
+        aims for, the size of each picture as a percentage, and its JPEG
+        quality."""
+        self.post(
+            "/appium/settings",
+            {
+                "settings": {
+                    "mjpegServerFramerate": capture["rate"],
+                    "mjpegScalingFactor": capture["scale"],
+                    "mjpegServerScreenshotQuality": capture["quality"],
+                }
+            },
+        )
+        self.capture = dict(capture)
+
+    def video_size(self):
+        """The size of the video: half the screen's pixels, rounded to even
+        numbers as H.264 needs. It stays the same whatever size the pictures
+        from WebDriverAgent are, so the capture can be retuned mid-stream."""
+        return int(self.width * 1.5) // 2 * 2, int(self.height * 1.5) // 2 * 2
+
+    def post(self, path, body):
+        with self.lock:
+            return wda("POST", f"/session/{self.session}{path}", body)
+
+    def touch(self, start, end=None, milliseconds=0):
+        """A tap at `start`, or a drag from `start` to `end`."""
+        steps = [
+            {"type": "pointerMove", "duration": 0, "x": start[0], "y": start[1]},
+            {"type": "pointerDown", "button": 0},
+        ]
+        if end is None:
+            steps.append({"type": "pause", "duration": 60})
+        else:
+            steps.append(
+                {"type": "pointerMove", "duration": milliseconds, "x": end[0], "y": end[1]}
+            )
+        steps.append({"type": "pointerUp", "button": 0})
+        self.post(
+            "/actions",
+            {
+                "actions": [
+                    {
+                        "type": "pointer",
+                        "id": "finger",
+                        "parameters": {"pointerType": "touch"},
+                        "actions": steps,
+                    }
+                ]
+            },
+        )
+
+    def tap(self, x, y):
+        self.touch((x, y))
+
+    def swipe(self, x1, y1, x2, y2, milliseconds):
+        self.touch((x1, y1), (x2, y2), milliseconds)
+
+    def type(self, text):
+        self.post("/wda/keys", {"value": list(text)})
+
+    def home(self):
+        self.post("/wda/pressButton", {"name": "home"})
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is in the device's points."""
+        with self.lock:
+            tree = wda("GET", f"/session/{self.session}/source?format=json", timeout=30)["value"]
+        listed = []
+
+        def walk(node, depth):
+            if not isinstance(node, dict) or depth > 80:
+                return
+            box = node.get("rect") or {}
+            if flagged(node.get("isVisible", True)) and all(
+                    isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
+                entry = listing(
+                    kind_of(str(node.get("type") or "")),
+                    node.get("label") or node.get("name"), node.get("value"),
+                    (box["x"], box["y"], box["width"], box["height"]),
+                    (0, 0, self.width, self.height),
+                    disabled=not flagged(node.get("isEnabled", True)),
+                    selected=flagged(node.get("isSelected")),
+                    focused=flagged(node.get("isFocused")),
+                )
+                if entry:
+                    listed.append(entry)
+            for child in node.get("children") or []:
+                walk(child, depth + 1)
+
+        walk(tree, 0)
+        return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
+
+    def live(self, message):
+        raise ValueError("live input needs the window route")
+
+
+class BuildFailed(Exception):
+    """A step of a rebuild failed; `lines` say why, in a few lines."""
+
+    def __init__(self, lines):
+        super().__init__(lines[0] if lines else "the build failed")
+        self.lines = lines
+
+
+def why_it_failed(output):
+    """The lines of a failed command's output that explain the failure."""
+    lines = []
+    for line in output.splitlines():
+        line = line.strip().replace(WORKSPACE + "/", "")
+        if ("error:" in line or line.startswith("fatal:")) and line not in lines:
+            lines.append(line[:300])
+    if not lines:
+        lines = [line.strip()[:300] for line in output.splitlines() if line.strip()][-5:]
+    return lines[:12] or ["no reason was given"]
+
+
+class Rebuild:
+    """Puts a fresh build of the app on the simulator while the session stays
+    open, so a change shows up in seconds rather than after a new session.
+
+    The code comes from the repository, exactly as it does when the session
+    starts: the agent fetches the branch again and builds that. Nothing to
+    build is ever accepted through the tunnel itself.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.asked = 0        # rebuilds asked for so far
+        self.finished = 0     # the newest request that a finished build covers
+        self.state = "idle"   # idle, building, ok or failed
+        self.stage = ""
+        self.seconds = 0.0
+        self.errors = []
+        self.built = ""       # the commit the app on the simulator was built from
+
+    def ask(self):
+        """Asks for a rebuild and returns its number. A request that arrives
+        during a build is covered by one more build after it."""
+        with self.lock:
+            self.asked += 1
+            number = self.asked
+            if self.state == "building":
+                return number
+            self.state = "building"
+            self.stage = "Starting"
+        threading.Thread(target=self.work, daemon=True).start()
+        return number
+
+    def report(self):
+        with self.lock:
+            return {
+                "asked": self.asked,
+                "finished": self.finished,
+                "state": self.state,
+                "stage": self.stage,
+                "seconds": self.seconds,
+                "errors": list(self.errors),
+            }
+
+    def work(self):
+        while True:
+            with self.lock:
+                covering = self.asked
+            began = time.time()
+            try:
+                self.build()
+                state, errors = "ok", []
+            except BuildFailed as failure:
+                state, errors = "failed", failure.lines
+            except Exception as error:
+                state, errors = "failed", [str(error)[:300]]
+            log(f"rebuild {covering}: {state} after {time.time() - began:.1f} s")
+            with self.lock:
+                self.seconds = round(time.time() - began, 1)
+                self.finished = covering
+                self.errors = errors
+                if self.asked == covering:
+                    self.state = state
+                    self.stage = ""
+                    return
+                # More changes arrived during this build: build once more.
+
+    def step(self, stage, command, timeout):
+        with self.lock:
+            self.stage = stage
+        try:
+            # At low priority, so the work takes only what drawing, recording
+            # and sending the screen leave over. On a Mac with three cores a
+            # compile at full priority starves them, and the session stops
+            # answering until it is done.
+            done = subprocess.run(
+                ["nice", "-n", "15", *command], cwd=WORKSPACE, capture_output=True, text=True,
+                errors="replace", timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise BuildFailed([f"{stage} took longer than {timeout} seconds"])
+        if done.returncode != 0:
+            raise BuildFailed(why_it_failed(done.stdout + "\n" + done.stderr))
+
+    def build(self):
+        if not (BRANCH and SCHEME and SIM_UDID):
+            raise BuildFailed(["this session was not started in a way that can rebuild"])
+        self.step(
+            "Fetching your changes",
+            ["git", "fetch", "--quiet", "--depth", "1", "origin", f"refs/heads/{BRANCH}"],
+            120,
+        )
+        self.step("Fetching your changes", ["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], 60)
+        # A request can arrive twice: when its answer is lost on the way back,
+        # it is sent again. The code is then the same as what is running, and
+        # building it once more would only restart the app under the user.
+        commit = self.commit()
+        if commit and commit == self.built:
+            log("rebuild: this code is already running")
+            return
+        if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
+            self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
+        projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
+        if not projects:
+            raise BuildFailed(["no Xcode project was found in the repository root"])
+        self.step(
+            "Compiling",
+            [
+                "xcodebuild", "-project", projects[0], "-scheme", SCHEME,
+                "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
+                "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
+            ],
+            900,
+        )
+        apps = sorted(glob.glob(os.path.join(
+            WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
+        if not apps:
+            raise BuildFailed(["the build produced no .app bundle"])
+        with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
+            bundle = plistlib.load(file)["CFBundleIdentifier"]
+        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 120)
+        self.step(
+            "Launching",
+            ["xcrun", "simctl", "launch", "--terminate-running-process", SIM_UDID, bundle],
+            60,
+        )
+        self.built = commit
+
+    def commit(self):
+        """The commit that is checked out, or nothing when git cannot say."""
+        try:
+            done = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=WORKSPACE, capture_output=True, text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+
+# Pictures waiting to be encoded. Kept short so the video never lags behind.
+TO_ENCODE = queue.Queue(maxsize=3)
+# How many pictures arrive each second, and how many video frames leave the
+# encoder. Comparing them shows where a limit lies.
+PICTURES = Rate()
+ENCODED = Rate()
+FRAMES = Frames()
+VIDEO = Video()
+DEVICE = Window() if ROUTE == "window" else WebDriver()
+REBUILD = Rebuild()
+last_seen = time.time()
+
+
+def read_mjpeg():
+    """Reads WebDriverAgent's video stream until it ends."""
+    with urllib.request.urlopen(MJPEG, timeout=3) as stream:
+        while True:
+            length = None
+            while True:
+                line = stream.readline()
+                if not line:
+                    return
+                line = line.strip()
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":", 1)[1])
+                elif not line and length is not None:
+                    break
+            data = stream.read(length)
+            if len(data) < length:
+                return
+            FRAMES.put(data, encode=True)
+
+
+def snapshot():
+    """One picture of the screen: a small JPEG if macOS can convert it, or
+    else the full-size PNG that WebDriverAgent hands back."""
+    picture = base64.b64decode(wda("GET", "/screenshot")["value"])
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            source = os.path.join(folder, "screen.png")
+            target = os.path.join(folder, "screen.jpg")
+            with open(source, "wb") as file:
+                file.write(picture)
+            subprocess.run(
+                ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "50",
+                 "-Z", "1311", source, "--out", target],
+                check=True,
+                capture_output=True,
+                timeout=10,
+            )
+            with open(target, "rb") as file:
+                return file.read(), "image/jpeg"
+    except Exception:
+        return picture, "image/png"
+
+
+def watch_screen():
+    while True:
+        try:
+            read_mjpeg()
+        except Exception as error:
+            log(f"video stream stopped: {error}")
+        # Without the stream, show screenshots as fast as they come, so the
+        # viewer stays usable, and try the stream again shortly.
+        retry_stream_at = time.time() + 8
+        while time.time() < retry_stream_at:
+            try:
+                data, kind = snapshot()
+                FRAMES.put(data, kind, encode=True)
+            except Exception as error:
+                log(f"screenshot failed: {error}")
+                time.sleep(1)
+
+
+def feed_encoder(encoder):
+    """Hands waiting pictures to ffmpeg until it goes away."""
+    while encoder.poll() is None:
+        try:
+            picture = TO_ENCODE.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            encoder.stdin.write(picture)
+            encoder.stdin.flush()
+        except OSError:
+            return
+
+
+def encode_pictures():
+    """Turns WebDriverAgent's pictures into H.264, restarting ffmpeg if it stops."""
+    wait_for_ffmpeg()
+    try:
+        DEVICE.tune(VIDEO_CAPTURE)
+    except Exception as error:  # The video still works, only slower.
+        log(f"could not switch to full-size capture: {error}")
+
+    width, height = DEVICE.video_size()
+    source = [
+        # Start at once instead of studying the input first.
+        "-probesize", "32", "-analyzeduration", "0",
+        "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", str(FRAME_RATE), "-i", "pipe:0",
+        # A fixed size, whatever comes in.
+        "-vf", f"scale={width}:{height}:flags=fast_bilinear",
+    ]
+    command = encoder_command(source, FRAME_RATE * 2, 2500)
+    while True:
+        encoder = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+        )
+        threading.Thread(target=feed_encoder, args=(encoder,), daemon=True).start()
+        publish_stream(encoder.stdout)
+        log(f"ffmpeg stopped with code {encoder.wait()}, starting it again")
+        time.sleep(2)
+
+
+def watch_idle():
+    while True:
+        time.sleep(5)
+        if time.time() - last_seen > IDLE_SECONDS:
+            log("nobody connected, ending the session")
+            end_session()
+            return
+
+
+def end_session():
+    with open(STOP_FILE, "w") as file:
+        file.write("stop\n")
+
+
+def websocket_frame(kind, payload):
+    """One WebSocket message from the server: 1 text, 2 binary, 9 ping."""
+    head = bytes([0x80 | kind])
+    size = len(payload)
+    if size < 126:
+        head += bytes([size])
+    elif size < 65536:
+        head += bytes([126]) + struct.pack(">H", size)
+    else:
+        head += bytes([127]) + struct.pack(">Q", size)
+    return head + payload
+
+
+def read_websocket(stream):
+    """Yields the text messages a WebSocket client sends, until it closes."""
+    while True:
+        head = stream.read(2)
+        if len(head) < 2:
+            return
+        kind, size = head[0] & 0x0F, head[1] & 0x7F
+        if not head[1] & 0x80:
+            return  # A client must mask what it sends.
+        if size == 126:
+            size = struct.unpack(">H", stream.read(2))[0]
+        elif size == 127:
+            size = struct.unpack(">Q", stream.read(8))[0]
+        if size > MAX_BODY:
+            return
+        mask = stream.read(4)
+        data = stream.read(size)
+        if len(mask) < 4 or len(data) < size or kind == 8:
+            return
+        if kind == 1:
+            yield bytes(byte ^ mask[at % 4] for at, byte in enumerate(data)).decode("utf-8", "replace")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "SwiftBridge"
+    sys_version = ""
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, body=b"", kind="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def allowed(self):
+        """Checks the secret token. Everything else waits behind this."""
+        global last_seen
+        given = self.headers.get("Authorization", "").encode()
+        if TOKEN and hmac.compare_digest(given, f"Bearer {TOKEN}".encode()):
+            last_seen = time.time()
+            return True
+        self.reply(401, {"error": "unauthorized"})
+        return False
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        url = urlparse(self.path)
+        if url.path == "/info":
+            self.reply(
+                200,
+                {
+                    "mode": DEVICE.mode,
+                    "width": DEVICE.width,
+                    "height": DEVICE.height,
+                    "device": os.environ.get("SIM_NAME", ""),
+                    "runtime": os.environ.get("SIM_RUNTIME", ""),
+                    # GitHub hands out Macs with three cores and with five,
+                    # and big animations are only smooth on the larger.
+                    "cores": os.cpu_count() or 0,
+                    "seconds_left": max(0, int(SESSION_ENDS - time.time())),
+                    "video": VIDEO.codec is not None,
+                    "pictures_per_second": PICTURES.per_second(),
+                    "video_frames_per_second": ENCODED.per_second(),
+                    "capture": DEVICE.capture,
+                    "build": REBUILD.report(),
+                },
+            )
+        elif url.path == "/frame":
+            try:
+                after = int(parse_qs(url.query).get("after", ["0"])[0])
+            except ValueError:
+                return self.reply(400, {"error": "bad frame number"})
+            frame = FRAMES.after(after, 2.0)
+            if frame is None:
+                return self.reply(204)
+            number, kind, data = frame
+            self.reply(200, data, kind, {"X-Frame": str(number)})
+        elif url.path == "/elements":
+            try:
+                found = DEVICE.elements()
+            except NotYet:
+                return self.reply(503, {"error": "the device is not describing its screen yet"})
+            except Exception as error:
+                log(f"elements failed: {error}")
+                return self.reply(502, {"error": "what is on the screen could not be read"})
+            self.reply(200, found)
+        elif url.path == "/video":
+            self.stream_video()
+        elif url.path == "/input":
+            self.take_input()
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def upgrade(self):
+        """Answers a WebSocket handshake. Returns whether it was one."""
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+            self.reply(400, {"error": "expected a websocket"})
+            return False
+        accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest())
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept.decode())
+        self.end_headers()
+        self.close_connection = True
+        return True
+
+    def stream_video(self):
+        """Upgrades to a WebSocket and pushes video frames down it.
+
+        The first message is text and names the codec. Every message after it
+        is one frame: a byte that is 1 for a key frame, eight bytes of time in
+        microseconds, then the H.264 data.
+        """
+        global last_seen
+        if VIDEO.codec is None:
+            return self.reply(503, {"error": "video is not ready yet"})
+        if not self.upgrade():
+            return
+
+        viewer = VIDEO.join()
+        named = None
+        try:
+            while not viewer.dropped and not os.path.exists(STOP_FILE):
+                if VIDEO.codec != named and VIDEO.codec is not None:
+                    named = VIDEO.codec
+                    announcement = json.dumps({"codec": named}).encode()
+                    self.wfile.write(websocket_frame(1, announcement))
+                try:
+                    message = viewer.waiting.get(timeout=5)
+                except queue.Empty:
+                    self.wfile.write(websocket_frame(9, b""))
+                    last_seen = time.time()
+                    continue
+                self.wfile.write(websocket_frame(2, message))
+                last_seen = time.time()
+        except OSError:
+            pass  # The viewer went away.
+        finally:
+            VIDEO.leave(viewer)
+
+    def take_input(self):
+        """Upgrades to a WebSocket and acts on the touches and keys that come
+        down it, each as it arrives. That is what lets a drag in the viewer
+        move the simulator while the mouse is still moving."""
+        global last_seen
+        if DEVICE.mode != "window":
+            return self.reply(404, {"error": "live input is not available"})
+        if not self.upgrade():
+            return
+        for message in read_websocket(self.rfile):
+            last_seen = time.time()
+            try:
+                DEVICE.live(message)
+            except (IndexError, ValueError) as error:
+                log(f"input refused: {error}")
+            except Exception as error:
+                log(f"input failed: {error}")
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self.reply(400, {"error": "bad length"})
+        if length > MAX_BODY:
+            return self.reply(413, {"error": "too large"})
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("expected an object")
+            self.act(urlparse(self.path).path, body)
+        except (KeyError, TypeError, ValueError) as error:
+            self.reply(400, {"error": str(error)})
+        except Exception as error:
+            log(f"{self.path} failed: {error}")
+            self.reply(502, {"error": "the simulator did not accept that"})
+
+    def act(self, path, body):
+        # Positions are fractions of the window, or the device's points,
+        # depending on how the simulator is reached.
+        place = fraction if DEVICE.mode == "window" else coordinate
+        if path == "/tap":
+            DEVICE.tap(place(body["x"]), place(body["y"]))
+        elif path == "/swipe":
+            milliseconds = int(min(max(float(body.get("seconds", 0.3)), 0.05), 3.0) * 1000)
+            DEVICE.swipe(
+                place(body["x1"]), place(body["y1"]),
+                place(body["x2"]), place(body["y2"]),
+                milliseconds,
+            )
+        elif path == "/type":
+            text = str(body["text"])
+            if not 0 < len(text) <= MAX_TEXT:
+                raise ValueError("text must be 1 to 200 characters")
+            DEVICE.type(text)
+        elif path == "/home":
+            DEVICE.home()
+        elif path == "/tune":
+            if DEVICE.mode == "window":
+                raise ValueError("the window route has nothing to tune")
+            capture = {
+                "rate": int(body.get("rate", DEVICE.capture["rate"])),
+                "scale": int(body.get("scale", DEVICE.capture["scale"])),
+                "quality": int(body.get("quality", DEVICE.capture["quality"])),
+            }
+            if not (1 <= capture["rate"] <= 60 and 25 <= capture["scale"] <= 100
+                    and 5 <= capture["quality"] <= 90):
+                raise ValueError("rate 1-60, scale 25-100, quality 5-90")
+            DEVICE.tune(capture)
+        elif path == "/reload":
+            return self.reply(200, {"ok": True, "build": REBUILD.ask()})
+        elif path == "/stop":
+            end_session()
+        else:
+            return self.reply(404, {"error": "not found"})
+        self.reply(200, {"ok": True})
+
+
+def main():
+    # Fail closed: without a proper token, serve nothing at all.
+    if len(TOKEN) < 32:
+        log("no session token, refusing to start")
+        sys.exit(1)
+
+    for attempt in range(30):
+        try:
+            DEVICE.start()
+            break
+        except Exception as error:
+            log(f"waiting for the simulator ({error})")
+            time.sleep(2)
+    else:
+        log("the simulator never answered")
+        sys.exit(1)
+    log(f"simulator reached by {ROUTE}: {DEVICE.width}x{DEVICE.height}")
+
+    DEVICE.run()
+    threading.Thread(target=watch_idle, daemon=True).start()
+
+    # Listen on this machine only; the tunnel is the one way in.
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    server.daemon_threads = True
+    log(f"agent listening on port {PORT}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

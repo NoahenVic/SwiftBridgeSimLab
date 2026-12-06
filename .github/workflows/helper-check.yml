@@ -1,0 +1,23 @@
+name: Helper check
+
+on:
+  push:
+    branches: [helper-check]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: Session files on macOS
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      # With the command a session compiles it with.
+      - name: Compile the simulator helper
+        run: swiftc -O -o "$RUNNER_TEMP/sim_screen" templates/sim_screen.swift
+
+      - name: Check the agent
+        run: SESSION_TOKEN=x python3 tests/sim_agent_check.py templates/sim_agent.py
