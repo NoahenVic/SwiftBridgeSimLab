@@ -80,6 +80,7 @@ LOG_START = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\S* \S+\[\d+:\d+\] 
 CHATTER = re.compile(
     r"XCTPerformOnMainRunLoop|Received attributes request for element|Fetching AX attributes"
     r"|Got attributes, transferring to dictionary|Replying with attribute values"
+    r"|for privileged AX value slot attributes"
 )
 # The further lines of such a message: the parts of a list it prints.
 CHATTER_GOES_ON = re.compile(r'^\s*([{}()]\s*;?|"?[\w.]+"? = .*[;{(]|"[^"]*",?)\s*$')
@@ -1358,6 +1359,8 @@ class WebDriver:
                 listed.remove(entry)
 
         walk(tree, 0)
+        # The same thing described twice over, as a scroll bar is.
+        listed = [entry for at, entry in enumerate(listed) if entry not in listed[:at]]
         under_the_tab_bar(listed, screen)
         return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 

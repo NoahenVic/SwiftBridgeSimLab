@@ -289,7 +289,7 @@ jobs:
             [ -f "$RUNNER_TEMP/helper.done" ] && break
             sleep 1
           done
-          if false; then
+          if [ -x "$HELPER" ] && "$HELPER" check; then
             # The runner's display starts out too small to show a phone.
             "$HELPER" display 1600 1200 || echo "The display keeps its own size"
             # The Dock would sit over the bottom of the window.
