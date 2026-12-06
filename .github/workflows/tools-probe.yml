@@ -1,0 +1,98 @@
+name: Tools probe
+
+# Homebrew takes six minutes to install the video encoder while a session
+# starts. Can what it installed be kept between sessions? One job installs,
+# packs what was new and saves it; the next restores it on a fresh Mac and
+# uses it.
+
+on:
+  push:
+    branches: [tools-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    name: Install, pack and save
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install with nothing else going on
+        run: |
+          PREFIX=$(brew --prefix)
+          echo "prefix: $PREFIX, image: $ImageOS $ImageVersion, $(uname -m)"
+          ls "$PREFIX/Cellar" | sort > "$RUNNER_TEMP/before.txt"
+          echo "kegs on the image: $(wc -l < "$RUNNER_TEMP/before.txt")"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          T0=$(date +%s)
+          brew install cloudflared > "$RUNNER_TEMP/brew.log" 2>&1
+          T1=$(date +%s)
+          brew install ffmpeg >> "$RUNNER_TEMP/brew.log" 2>&1
+          T2=$(date +%s)
+          echo "TIMES cloudflared $(( T1 - T0 )) s, ffmpeg $(( T2 - T1 )) s"
+          grep -c "Pouring" "$RUNNER_TEMP/brew.log" | sed 's/^/bottles poured: /'
+          grep -E "Fetching|Downloading" "$RUNNER_TEMP/brew.log" | wc -l | sed 's/^/downloads: /'
+          ls "$PREFIX/Cellar" | sort > "$RUNNER_TEMP/after.txt"
+          NEW=$(comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt")
+          echo "new kegs: $(echo "$NEW" | wc -l): $(echo $NEW)"
+          mkdir -p "$RUNNER_TEMP/swiftbridge-tools"
+          T3=$(date +%s)
+          ( cd "$PREFIX" && tar -cf "$RUNNER_TEMP/swiftbridge-tools/tools.tar" \
+              $(for keg in $NEW; do echo "Cellar/$keg"; [ -e "opt/$keg" ] && echo "opt/$keg"; done) )
+          echo "TIMES packing $(( $(date +%s) - T3 )) s, $(du -m "$RUNNER_TEMP/swiftbridge-tools/tools.tar" | cut -f1) MB"
+          echo "$NEW" > "$RUNNER_TEMP/swiftbridge-tools/kegs.txt"
+          echo "what ffmpeg is linked against that is not the system's:"
+          otool -L "$PREFIX/opt/ffmpeg/bin/ffmpeg" | grep -v "/usr/lib\|/System" | head -12
+
+      - name: Save
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/swiftbridge-tools
+          key: tools-probe-${{ github.run_id }}
+
+  use:
+    name: Restore and use
+    needs: pack
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Before
+        run: |
+          echo "on the image: ffmpeg=$(command -v ffmpeg || echo no) cloudflared=$(command -v cloudflared || echo no)"
+          date +%s > "$RUNNER_TEMP/t0"
+
+      - name: Restore
+        id: tools
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/swiftbridge-tools
+          key: tools-probe-${{ github.run_id }}
+
+      - name: Unpack and use
+        run: |
+          echo "TIMES restoring $(( $(date +%s) - $(cat "$RUNNER_TEMP/t0") )) s, hit: ${{ steps.tools.outputs.cache-hit }}"
+          PREFIX=$(brew --prefix)
+          T0=$(date +%s)
+          tar -xf "$RUNNER_TEMP/swiftbridge-tools/tools.tar" -C "$PREFIX"
+          for tool in ffmpeg cloudflared; do
+            [ -x "$PREFIX/opt/$tool/bin/$tool" ] && ln -sf "$PREFIX/opt/$tool/bin/$tool" "$PREFIX/bin/$tool"
+          done
+          echo "TIMES unpacking $(( $(date +%s) - T0 )) s"
+          command -v ffmpeg cloudflared
+          cloudflared --version
+          ffmpeg -hide_banner -version | head -n 2
+          # The encoding a session does: pictures in, H.264 out.
+          T1=$(date +%s)
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=size=456x972:rate=20 -t 3 \
+            -an -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency -g 40 -bf 0 -crf 25 \
+            -x264-params aud=1:repeat-headers=1 -f h264 "$RUNNER_TEMP/out.h264"
+          echo "TIMES encoding $(( $(date +%s) - T1 )) s, $(wc -c < "$RUNNER_TEMP/out.h264") bytes of video"
+          # A tunnel opens with the restored program as with an installed one.
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8787 > "$RUNNER_TEMP/tunnel.log" 2>&1 &
+          for attempt in $(seq 1 30); do
+            grep -q 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" && break
+            sleep 1
+          done
+          grep -q 'trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" && echo "the tunnel opened after $attempt s" || echo "no tunnel"
+          kill %1 2> /dev/null || true
