@@ -70,7 +70,7 @@ struct NotesView: View {
                     if !notes.isEmpty {
                         Button("Clear all") {
                             withAnimation(.snappy) {
-                                notes.removeAll(keepCapacity: true)
+                                notes.removeAll(keepingCapacity: true)
                             }
                         }
                         .font(.subheadline.weight(.semibold))
