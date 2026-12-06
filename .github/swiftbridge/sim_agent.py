@@ -61,6 +61,20 @@ WORKSPACE = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
 BRANCH = os.environ.get("GITHUB_REF_NAME", "")
 SCHEME = os.environ.get("SCHEME", "")
 SIM_UDID = os.environ.get("SIM_UDID", "")
+# The app, and the two files that keep what it prints from every start of it.
+APP_BUNDLE = os.environ.get("APP_BUNDLE_ID", "")
+APP_FILES = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+APP_OUT, APP_ERR = os.path.join(APP_FILES, "app.out"), os.path.join(APP_FILES, "app.err")
+# Where macOS writes down why a program stopped.
+CRASH_REPORTS = os.path.expanduser("~/Library/Logs/DiagnosticReports")
+# The most of what the app printed that is handed out at once, in characters.
+APP_TAIL = 12000
+# An app started from here writes what it prints as it prints it, as under
+# Xcode. Otherwise `print` waits in a buffer until that is full, and what
+# was printed before a crash is lost. Its log messages are written to its
+# errors too. simctl hands the app what is named SIMCTL_CHILD_ here.
+os.environ.setdefault("SIMCTL_CHILD_NSUnbufferedIO", "YES")
+os.environ.setdefault("SIMCTL_CHILD_OS_ACTIVITY_DT_MODE", "YES")
 
 # With nobody connected for this long, the session ends to save runner time.
 IDLE_SECONDS = 180
@@ -107,6 +121,12 @@ ELEMENTS_START = 90
 # The Simulator's own view of the device runs a little behind the device.
 # Asked right after a touch, it still describes the screen from before.
 ELEMENTS_SETTLE = 2.0
+# A tab bar takes touches a little beyond its tabs: by this part of a tab's
+# height. In a session the bar began 4 points above tabs that were 54 high.
+TAB_BAR_MARGIN = 0.15
+# How much of an element has to show above a tab bar for a touch there to be
+# safe, as a part of a tab's height.
+TAB_BAR_SHOWING = 0.4
 # Kinds of element that are worth listing even without a name, because they
 # can be touched.
 TOUCHED = {
@@ -457,6 +477,269 @@ def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected
     return entry
 
 
+def under_the_tab_bar(listed, bounds):
+    """Looks after what lies behind a tab bar at the bottom of the screen. A
+    list scrolls on behind the bar, and a touch on the middle of a row there
+    lands on the bar: a tab is opened and the row is not.
+
+    An element of which enough shows above the bar is touched there. One of
+    which too little shows is marked as covered. `bounds` is the screen's
+    (left, top, right, bottom), in the unit the elements are listed in."""
+    tabs = [entry for entry in listed if entry["kind"] == "tab"]
+    if len(tabs) < 2:
+        return
+    top, bottom = min(tab["y"] for tab in tabs), max(tab["y"] + tab["height"] for tab in tabs)
+    if (top + bottom) / 2 < (bounds[1] + bounds[3]) / 2:
+        return  # a bar at the top covers nothing that scrolls behind it
+    tall = bottom - top
+    # The bar is as wide as the screen, whatever it draws of itself, and
+    # nothing below it can be touched either.
+    edge = top - tall * TAB_BAR_MARGIN
+    for entry in listed:
+        if entry["kind"] == "tab":
+            continue
+        x = entry.get("touch_x", entry["x"] + entry["width"] / 2)
+        y = entry.get("touch_y", entry["y"] + entry["height"] / 2)
+        if y < edge:
+            continue
+        showing = edge - entry["y"]
+        if showing >= tall * TAB_BAR_SHOWING:
+            entry["touch_x"], entry["touch_y"] = round(x, 4), round(entry["y"] + showing / 2, 4)
+        else:
+            entry["covered"] = True
+
+
+def alive(pid):
+    """Whether a process of this number is there."""
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+class App:
+    """What the app prints, whether it still runs, and why it stopped."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.bundle = APP_BUNDLE
+        # The app's process, as the Mac numbers it: an app on the simulator
+        # is a process of the Mac.
+        self.pid = App.process(os.environ.get("APP_PID", ""))
+        # Whether that process was started from here, with what it prints
+        # going to the files. One started by a tap on its icon is not.
+        self.watched = self.pid is not None
+        # Crash reports older than this are about an earlier start.
+        self.since = 0.0
+        self.listed = None      # whether the device listed the app as running
+        self.listed_at = 0.0
+        self.listing = False
+        self.was = None
+
+    @staticmethod
+    def process(text):
+        """The process in what `simctl launch` prints: "com.example.app: 12345"."""
+        found = re.search(r"(\d+)\s*$", text or "")
+        return int(found.group(1)) if found else None
+
+    def launching(self, bundle):
+        """The command that starts the app, a running copy of it ended first."""
+        return [
+            "xcrun", "simctl", "launch", "--terminate-running-process",
+            f"--stdout={APP_OUT}", f"--stderr={APP_ERR}", SIM_UDID, bundle,
+        ]
+
+    def launched(self, bundle, printed):
+        """Takes note of a start of the app, from what the command printed."""
+        with self.lock:
+            self.bundle, self.pid = bundle, App.process(printed)
+            self.watched = self.pid is not None
+            self.since, self.listed, self.listed_at = time.time(), None, 0.0
+        log(f"the app was started{'' if self.watched else ', as a process that could not be told'}")
+
+    def running(self, wait=False):
+        """Whether the app runs, or None when that cannot be told. Costs
+        nothing while the process that was started is there. Once it is not,
+        the device is asked whether the app runs as another process, as it
+        does after a tap on its icon: every few seconds at most, and without
+        waiting for the answer unless `wait` is set."""
+        with self.lock:
+            pid = self.pid
+        if pid and alive(pid):
+            return self.tell(True)
+        with self.lock:
+            due = not self.listing and time.time() - self.listed_at >= 5
+            if due:
+                self.listing = True
+        if due and wait:
+            self.ask_the_device()
+        elif due:
+            threading.Thread(target=self.ask_the_device, daemon=True).start()
+        with self.lock:
+            now, listed = self.pid, self.listed
+        if now and now != pid and alive(now):
+            return self.tell(True)
+        # The process that was started is gone, whatever the device says later.
+        return self.tell(False if pid or listed is False else None)
+
+    def tell(self, runs):
+        with self.lock:
+            changed, self.was = runs is not None and self.was is not None and runs != self.was, runs
+        if changed:
+            log("the app runs again" if runs else "the app is no longer running")
+        return runs
+
+    def ask_the_device(self):
+        """Asks the device for its running jobs and looks the app up in them."""
+        listed, pid = None, None
+        try:
+            done = subprocess.run(
+                ["xcrun", "simctl", "spawn", SIM_UDID, "launchctl", "list"],
+                capture_output=True, text=True, errors="replace", timeout=15,
+            )
+            if done.returncode == 0:
+                pid = App.listed_as(done.stdout, self.bundle)
+                listed = pid is not None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        with self.lock:
+            self.listed, self.listed_at, self.listing = listed, time.time(), False
+            if pid and pid != self.pid:
+                self.pid, self.watched = pid, False
+
+    @staticmethod
+    def listed_as(jobs, bundle):
+        """The app's process in the device's list of jobs, or nothing when
+        it has none. A line of the list reads
+        "1234  0  UIKitApplication:com.example.App[1a2b][rb-legacy]", with
+        a dash for the number when the app has ended."""
+        for line in jobs.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[-1].startswith(f"UIKitApplication:{bundle}["):
+                return int(parts[0]) if parts[0].isdigit() else None
+        return None
+
+    @staticmethod
+    def tail(path):
+        """The end of what was written to one of the app's files."""
+        # The device has a folder of its own on the Mac, and a path given
+        # for a file may be taken to lie in there.
+        inside = os.path.join(
+            os.path.expanduser("~/Library/Developer/CoreSimulator/Devices"), SIM_UDID, "data",
+            path.lstrip("/"),
+        )
+        for place in (path, inside):
+            try:
+                with open(place, "rb") as file:
+                    file.seek(0, os.SEEK_END)
+                    size = file.tell()
+                    file.seek(max(0, size - APP_TAIL * 4))
+                    return file.read().decode("utf-8", "replace")[-APP_TAIL:]
+            except OSError:
+                continue
+        return ""
+
+    def crash(self, folder=CRASH_REPORTS):
+        """macOS's newest report of the app stopping since it was last
+        started from here, in short, or nothing when there is none."""
+        with self.lock:
+            bundle, since = self.bundle, self.since
+        found = []
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return None
+        for name in names:
+            if not name.endswith(".ips"):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                changed = os.path.getmtime(path)
+            except OSError:
+                continue
+            if changed >= since - 2:
+                found.append((changed, path))
+        for _, path in sorted(found, reverse=True)[:20]:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as file:
+                    header = json.loads(file.readline())
+                    report = json.loads(file.read())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(header, dict) or not isinstance(report, dict):
+                continue
+            if bundle and header.get("bundleID") != bundle:
+                continue
+            return App.in_short(header, report)
+        return None
+
+    @staticmethod
+    def in_short(header, report):
+        """What a crash report says that explains the crash: what kind it
+        was, what the program said as it stopped, and where it was."""
+        exception = report.get("exception") or {}
+        kind = " ".join(str(part) for part in (exception.get("type"), exception.get("signal")) if part)
+        said = []
+        for lines in (report.get("asi") or {}).values():
+            said.extend(str(line).strip() for line in lines if str(line).strip())
+        indicator = (report.get("termination") or {}).get("indicator")
+        if indicator and not said:
+            said.append(str(indicator))
+        images = report.get("usedImages") or []
+        threads = report.get("threads") or []
+        thread = next((thread for thread in threads if thread.get("triggered")), None) or {}
+        frames = []
+        for frame in (thread.get("frames") or [])[:14]:
+            at = frame.get("imageIndex")
+            image = images[at].get("name", "?") if isinstance(at, int) and 0 <= at < len(images) else "?"
+            where = str(frame.get("symbol") or hex(int(frame.get("imageOffset") or 0)))
+            if frame.get("sourceFile"):
+                where += f" ({frame['sourceFile']}:{frame.get('sourceLine', '?')})"
+            frames.append(f"{image}  {where}"[:300])
+        return {
+            "kind": kind[:200],
+            "said": [line[:400] for line in said[:8]],
+            "frames": App.readable(frames),
+            "at": str(header.get("timestamp") or "")[:40],
+        }
+
+    @staticmethod
+    def readable(frames):
+        """Swift's names for functions as a person would write them, where
+        the Mac's own tool can say: "closure #1 in NotesView.add()" and not
+        "$s7Skyline9NotesViewV3addyyFyycfU_"."""
+        if not frames:
+            return frames
+        try:
+            done = subprocess.run(
+                ["xcrun", "swift-demangle", "--simplified"], input="\n".join(frames),
+                capture_output=True, text=True, errors="replace", timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return frames
+        lines = done.stdout.splitlines()
+        if done.returncode != 0 or len(lines) != len(frames):
+            return frames
+        return [line[:300] for line in lines]
+
+    def report(self):
+        runs = self.running(wait=True)
+        with self.lock:
+            watched = self.watched
+        return {
+            "running": runs,
+            "watched": watched,
+            "output": App.tail(APP_OUT),
+            "errors": App.tail(APP_ERR),
+            "crash": self.crash(),
+        }
+
+
 class NotYet(Exception):
     """The device has not started describing its screen."""
 
@@ -722,6 +1005,7 @@ class Window:
             )
             if entry:
                 listed.append(entry)
+        under_the_tab_bar(listed, (left, top, left + width, top + height))
         found = {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
         if silent_for is not None:
             # Nothing is listed, and whether that is the screen or the device
@@ -968,6 +1252,7 @@ class WebDriver:
                 walk(child, depth + 1)
 
         walk(tree, 0)
+        under_the_tab_bar(listed, (0, 0, self.width, self.height))
         return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 
     def live(self, message):
@@ -1011,7 +1296,12 @@ class Rebuild:
         self.stage = ""
         self.seconds = 0.0
         self.errors = []
-        self.built = ""       # the commit the app on the simulator was built from
+        # The commit the app on the simulator was built from: at first the
+        # one the session was started with.
+        self.built = self.commit()
+        # What the last request came to: "built", "started" when the app
+        # had stopped and was only started again, or nothing.
+        self.did = ""
 
     def ask(self):
         """Asks for a rebuild and returns its number. A request that arrives
@@ -1035,6 +1325,7 @@ class Rebuild:
                 "stage": self.stage,
                 "seconds": self.seconds,
                 "errors": list(self.errors),
+                "did": self.did,
             }
 
     def work(self):
@@ -1076,6 +1367,7 @@ class Rebuild:
             raise BuildFailed([f"{stage} took longer than {timeout} seconds"])
         if done.returncode != 0:
             raise BuildFailed(why_it_failed(done.stdout + "\n" + done.stderr))
+        return done.stdout
 
     def build(self):
         if not (BRANCH and SCHEME and SIM_UDID):
@@ -1090,8 +1382,15 @@ class Rebuild:
         # it is sent again. The code is then the same as what is running, and
         # building it once more would only restart the app under the user.
         commit = self.commit()
+        self.did = ""
         if commit and commit == self.built:
-            log("rebuild: this code is already running")
+            # Unless the app has stopped: then it is started again as it is.
+            if APP.bundle and APP.running(wait=True) is False:
+                log("rebuild: this code is installed and the app has stopped; starting it again")
+                APP.launched(APP.bundle, self.step("Launching", APP.launching(APP.bundle), 60))
+                self.did = "started"
+            else:
+                log("rebuild: this code is already running")
             return
         if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
             self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
@@ -1114,12 +1413,8 @@ class Rebuild:
         with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
             bundle = plistlib.load(file)["CFBundleIdentifier"]
         self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 120)
-        self.step(
-            "Launching",
-            ["xcrun", "simctl", "launch", "--terminate-running-process", SIM_UDID, bundle],
-            60,
-        )
-        self.built = commit
+        APP.launched(bundle, self.step("Launching", APP.launching(bundle), 60))
+        self.built, self.did = commit, "built"
 
     def commit(self):
         """The commit that is checked out, or nothing when git cannot say."""
@@ -1142,6 +1437,7 @@ ENCODED = Rate()
 FRAMES = Frames()
 VIDEO = Video()
 DEVICE = Window() if ROUTE == "window" else WebDriver()
+APP = App()
 REBUILD = Rebuild()
 last_seen = time.time()
 
@@ -1350,8 +1646,15 @@ class Handler(BaseHTTPRequestHandler):
                     "video_frames_per_second": ENCODED.per_second(),
                     "capture": DEVICE.capture,
                     "build": REBUILD.report(),
+                    "app_running": APP.running(),
                 },
             )
+        elif url.path == "/logs":
+            try:
+                self.reply(200, APP.report())
+            except Exception as error:
+                log(f"logs failed: {error}")
+                self.reply(502, {"error": "what the app printed could not be read"})
         elif url.path == "/frame":
             try:
                 after = int(parse_qs(url.query).get("after", ["0"])[0])
@@ -1361,7 +1664,11 @@ class Handler(BaseHTTPRequestHandler):
             if frame is None:
                 return self.reply(204)
             number, kind, data = frame
-            self.reply(200, data, kind, {"X-Frame": str(number)})
+            extra = {"X-Frame": str(number)}
+            if APP.running() is False:
+                # The picture is of a device whose app has stopped.
+                extra["X-App"] = "stopped"
+            self.reply(200, data, kind, extra)
         elif url.path == "/elements":
             try:
                 found = DEVICE.elements()

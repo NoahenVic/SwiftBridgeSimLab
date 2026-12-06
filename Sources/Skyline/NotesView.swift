@@ -1,4 +1,7 @@
 import SwiftUI
+import os
+
+private let log = Logger(subsystem: "dev.swiftbridge.skyline", category: "notes")
 
 /// One note. It has a name of its own, so two notes with the same words
 /// stay two notes.
@@ -101,6 +104,11 @@ struct NotesView: View {
     private func add() {
         let text = trimmed
         guard !text.isEmpty else { return }
+        print("Notes: adding a note called", text)
+        log.info("there were \(notes.count) notes before this one")
+        if text == "crash" {
+            fatalError("A note cannot be called crash")
+        }
         withAnimation(.snappy) {
             notes.insert(Note(text: text), at: 0)
         }
