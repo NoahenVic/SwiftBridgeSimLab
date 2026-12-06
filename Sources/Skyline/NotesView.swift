@@ -67,6 +67,17 @@ struct NotesView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 6)
 
+                    if !notes.isEmpty {
+                        Button("Clear all") {
+                            withAnimation(.snappy) {
+                                notes.removeAll(keepCapacity: true)
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.horizontal, 6)
+                    }
+
                     if notes.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "note.text")
