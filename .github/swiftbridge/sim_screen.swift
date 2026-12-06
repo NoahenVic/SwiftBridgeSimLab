@@ -13,8 +13,6 @@
 //   sim_screen serve                 takes input commands, one per line
 //   sim_screen elements              prints what is in the device window, as
 //                                    macOS accessibility describes it, in JSON
-//   sim_screen describing            says whether the device has started
-//                                    describing its screen
 //
 // Input commands give positions in points on the Mac's screen:
 //   down X Y | move X Y | up X Y     the mouse button, for taps and drags
@@ -470,25 +468,6 @@ func screenElements() -> [String: Any]? {
     return ["elements": found, "cut": cut]
 }
 
-/// Whether the device has started describing its screen: whether the part
-/// of the window that is the device's screen names anything in it. A device
-/// starts only once it is asked, so asking this is also what starts it.
-func deviceDescribes() -> Bool {
-    guard let window = deviceWindow() else { return false }
-    let app = AXUIElementCreateApplication(window.process)
-    AXUIElementSetMessagingTimeout(app, 3)
-    let windows: [AXUIElement] = (axValue(app, "AXWindows") as? [AXUIElement]) ?? []
-    for one in windows {
-        let parts: [AXUIElement] = (axValue(one, "AXChildren") as? [AXUIElement]) ?? []
-        for part in parts {
-            if axText(axValue(part, "AXSubrole")) != deviceScreen { continue }
-            let inside: [AXUIElement] = (axValue(part, "AXChildren") as? [AXUIElement]) ?? []
-            if !inside.isEmpty { return true }
-        }
-    }
-    return false
-}
-
 // MARK: - Commands
 
 let arguments = CommandLine.arguments
@@ -525,8 +504,6 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
-case "describing":
-    exit(deviceDescribes() ? 0 : 1)
 case "elements":
     guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),
@@ -534,5 +511,5 @@ case "elements":
     else { fail("what is on the screen could not be written down") }
     FileHandle.standardOutput.write(data)
 default:
-    fail("usage: sim_screen check | display | window | serve | elements | describing")
+    fail("usage: sim_screen check | display | window | serve | elements")
 }

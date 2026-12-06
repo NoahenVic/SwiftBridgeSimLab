@@ -98,9 +98,11 @@ MAX_NAME = 200
 # has not described its screen yet. The CLI gives up on a call after 25
 # seconds, and one reading can take 7.
 ELEMENTS_WAIT = 14
-# How long after it was first asked a device may take to start describing its
-# screen. Measured: 9 to 30 seconds. After this long, a screen with nothing
-# on it is taken for one that has nothing with a name.
+# How long after it was first asked a device is waited for to start describing
+# its screen. Measured: 9 seconds to a couple of minutes. After this long an
+# answer is given all the same. It says for how long the device has described
+# nothing, since that may be a screen without names or a device that has not
+# started.
 ELEMENTS_START = 90
 # The Simulator's own view of the device runs a little behind the device.
 # Asked right after a touch, it still describes the screen from before.
@@ -504,6 +506,9 @@ class Window:
         # Whether the device has described its screen yet. It starts doing
         # so only once somebody asks, and the first answers are empty.
         self.described = False
+        # Whether it was asked for so long without describing anything that
+        # answers are given all the same.
+        self.silent = False
         # When it was first asked to, and when the simulator was last touched.
         self.asked_at = None
         self.touched_at = 0.0
@@ -647,22 +652,31 @@ class Window:
         settling = self.touched_at + ELEMENTS_SETTLE - began
         if settling > 0:
             time.sleep(settling)
-        until = began + (5 if self.described else ELEMENTS_WAIT)
+        # A device that may be starting is given longer than one that has
+        # described a screen before, or that has been silent for so long that
+        # another few seconds are unlikely to change it.
+        starting = not self.described and not self.silent
+        until = began + (ELEMENTS_WAIT if starting else 5)
         while True:
             seen = self.read_window()
             screen, inside = device_part(seen["elements"])
             if inside or time.time() >= until:
                 break
             time.sleep(1.5)
+        # For how long the device has described nothing, when it never has.
+        silent_for = None
         if not self.described:
             waited = time.time() - self.asked_at
-            if not inside and waited < ELEMENTS_START:
-                raise NotYet()
-            self.described = True
             if inside:
+                self.described = True
                 log(f"the device describes its screen, {waited:.0f} s after it was first asked")
+            elif waited < ELEMENTS_START:
+                raise NotYet()
             else:
-                log(f"the device described nothing in {waited:.0f} s; its screen is taken to have no names")
+                if not self.silent:
+                    log(f"the device described nothing in {waited:.0f} s; from here on that is what is answered")
+                self.silent = True
+                silent_for = int(waited)
 
         across, down = max(self.width - 1, 1), max(self.height - 1, 1)
 
@@ -699,7 +713,12 @@ class Window:
             )
             if entry:
                 listed.append(entry)
-        return {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
+        found = {"elements": listed[:MAX_ELEMENTS], "more": bool(seen.get("cut")) or len(listed) > MAX_ELEMENTS}
+        if silent_for is not None:
+            # Nothing is listed, and whether that is the screen or the device
+            # cannot be told from here.
+            found["silent"] = silent_for
+        return found
 
     # Touching
 

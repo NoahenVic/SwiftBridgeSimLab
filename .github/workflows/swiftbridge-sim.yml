@@ -27,10 +27,6 @@ on:
         description: Longest the session may stay open
         required: false
         default: "10"
-      describe:
-        description: Have the simulator ready to name what is on its screen (1 or 0)
-        required: false
-        default: "0"
 
 permissions:
   contents: read
@@ -50,7 +46,6 @@ jobs:
       SCHEME: ${{ inputs.scheme }}
       DEVICE: ${{ inputs.device }}
       MINUTES: ${{ inputs.minutes }}
-      DESCRIBE: ${{ inputs.describe }}
       # The WebDriverAgent release used when the Simulator's window cannot be.
       WDA_VERSION: v16.15.3
     steps:
@@ -187,14 +182,6 @@ jobs:
           fi
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
           xcrun simctl install "$SIM_UDID" "$APP"
-          # An AI agent asks what is on the screen by name, which the app
-          # tells iOS accessibility. An app only does that in full when
-          # accessibility is on as it starts, so it is switched on first.
-          if [ "$DESCRIBE" = "1" ]; then
-            for KEY in AccessibilityEnabled ApplicationAccessibilityEnabled; do
-              xcrun simctl spawn "$SIM_UDID" defaults write com.apple.Accessibility "$KEY" -bool true || true
-            done
-          fi
           xcrun simctl launch "$SIM_UDID" "$BUNDLE_ID"
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
 
