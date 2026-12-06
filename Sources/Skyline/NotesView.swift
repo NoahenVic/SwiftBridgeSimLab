@@ -20,7 +20,7 @@ struct NotesView: View {
 
     private var count: String {
         switch notes.count {
-        case 0: return "No notes yet"
+        case 0: return "No notes yet" + 1
         case 1: return "1 note"
         default: return "\(notes.count) notes"
         }
