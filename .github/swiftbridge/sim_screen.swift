@@ -285,6 +285,34 @@ func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
     return CGRect(origin: origin, size: extent)
 }
 
+/// PROBE: every attribute an element has, as text.
+func axProbe(_ element: AXUIElement) -> [String: String] {
+    var out: [String: String] = [:]
+    var names: CFArray?
+    if AXUIElementCopyAttributeNames(element, &names) == .success, let all = names as? [String] {
+        for name in all {
+            if name == "AXChildren" || name == "AXParent" || name == "AXWindow" || name == "AXTopLevelUIElement" {
+                continue
+            }
+            if let value = axValue(element, name) {
+                out[name] = String(String(describing: value).prefix(160))
+            } else {
+                out[name] = "(none)"
+            }
+        }
+    }
+    var actions: CFArray?
+    if AXUIElementCopyActionNames(element, &actions) == .success, let all = actions as? [String] {
+        out["(actions)"] = all.joined(separator: ",")
+    }
+    var parameterized: CFArray?
+    if AXUIElementCopyParameterizedAttributeNames(element, &parameterized) == .success,
+       let all = parameterized as? [String] {
+        out["(parameterized)"] = all.joined(separator: ",")
+    }
+    return out
+}
+
 /// Everything macOS accessibility says is in the device window: the window's
 /// own buttons and, among them, what the app on the device shows. The
 /// Simulator passes the device's accessibility on to the Mac, so nothing has
@@ -445,6 +473,10 @@ func screenElements() -> [String: Any]? {
         if let touch = axPoint(values[14]) {
             entry["touch_x"] = Double(touch.x)
             entry["touch_y"] = Double(touch.y)
+        }
+        if onDevice, ProcessInfo.processInfo.environment["SIM_PROBE"] != nil,
+           role == "AXButton" || role == "AXTextField" {
+            entry["probe"] = axProbe(element)
         }
         found.append(entry)
 
