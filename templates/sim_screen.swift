@@ -504,7 +504,7 @@ case "serve":
         print(perform(line) ? "ok" : "bad")
         fflush(stdout)
     }
-case "elements" :: 
+case "elements":
     guard let seen = screenElements() else { fail("the Simulator has no window on screen") }
     guard JSONSerialization.isValidJSONObject(seen),
           let data = try? JSONSerialization.data(withJSONObject: seen)
