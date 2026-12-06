@@ -298,7 +298,11 @@ jobs:
             # unexpectedly, which the simulator's own apps sometimes do.
             defaults write com.apple.CrashReporter DialogType none || true
             killall Dock > /dev/null 2>&1 || true
+            # This step took 12 seconds in one session and three minutes in
+            # another, so it says where its time went.
+            ASKED=$(date +%s)
             open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID" || true
+            echo "The Simulator was asked to open, which took $(( $(date +%s) - ASKED )) s"
             for attempt in $(seq 1 90); do
               if "$HELPER" window > /dev/null 2>&1; then
                 ROUTE=window
@@ -306,6 +310,7 @@ jobs:
               fi
               sleep 1
             done
+            echo "Its window was looked for $attempt times, until $(( $(date +%s) - ASKED )) s after that"
           else
             tail -n 5 "$RUNNER_TEMP/helper.log" 2> /dev/null || true
           fi
@@ -324,7 +329,7 @@ jobs:
                 sleep 2
               fi
             fi
-            echo "Using the Simulator's own window: $("$HELPER" window || true)"
+            echo "Using the Simulator's own window: $("$HELPER" window || true), $(( $(date +%s) - ASKED )) s after it was asked to open"
           else
             echo "The Simulator's window cannot be used here; using WebDriverAgent"
           fi
