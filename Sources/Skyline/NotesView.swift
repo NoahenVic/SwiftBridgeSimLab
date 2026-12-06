@@ -106,7 +106,7 @@ struct NotesView: View {
         guard !text.isEmpty else { return }
         print("Notes: adding a note called", text)
         log.info("there were \(notes.count) notes before this one")
-        if text == "crash" {
+        if text.lowercased() == "crash" {
             fatalError("A note cannot be called crash")
         }
         withAnimation(.snappy) {
