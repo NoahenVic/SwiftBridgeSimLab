@@ -72,6 +72,19 @@ APP_TAIL = 60000
 # What a line that says why the app gave up has in it: Swift's fatal errors
 # and failed checks, and an exception nobody caught.
 LAST_WORDS = re.compile(r"Fatal error|Precondition failed|Assertion failed|uncaught exception")
+# How a log message begins among the app's errors: the time and the process.
+LOG_START = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\S* \S+\[\d+:\d+\] ")
+# What Apple's testing framework logs from inside the app each time
+# WebDriverAgent asks it about its screen: several screens of it for every
+# list of elements, none of it the app's own.
+CHATTER = re.compile(
+    r"XCTPerformOnMainRunLoop|Received attributes request for element|Fetching AX attributes"
+    r"|Got attributes, transferring to dictionary|Replying with attribute values"
+)
+# The further lines of such a message: the parts of a list it prints.
+CHATTER_GOES_ON = re.compile(r'^\s*([{}()]\s*;?|"?[\w.]+"? = .*[;{(]|"[^"]*",?)\s*$')
+# How much of the app's errors is read to find its own lines among that.
+CHATTER_TAIL = 600000
 # An app started from here writes what it prints as it prints it, as under
 # Xcode. Otherwise `print` waits in a buffer until that is full, and what
 # was printed before a crash is lost. Its log messages are written to its
@@ -146,6 +159,10 @@ HOLDERS = {
 }
 # What macOS calls an element more exactly than by its role.
 SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle", "AXTabButton"}
+# Kinds that are one thing to touch, whatever they are drawn with: the picture
+# and the words inside a button are the button.
+WHOLE = {"button", "link", "tab"}
+SWITCHES = {"switch", "toggle"}
 # What macOS calls the part of the Simulator's window that is the device's
 # screen. Everything the app shows lies inside it.
 DEVICE_SCREEN = "iOSContentGroup"
@@ -644,7 +661,22 @@ class App:
         return None
 
     @staticmethod
-    def tail(path):
+    def own(errors, cut=False):
+        """The app's errors without what the testing framework wrote among
+        them. `cut` says that the text starts in the middle of the file,
+        where the end of such a message may be the first thing in it."""
+        kept, dropping = [], cut
+        for line in errors.splitlines(keepends=True):
+            if LOG_START.match(line):
+                dropping = bool(CHATTER.search(line))
+            elif dropping and not CHATTER_GOES_ON.match(line):
+                dropping = False
+            if not dropping:
+                kept.append(line)
+        return "".join(kept)
+
+    @staticmethod
+    def tail(path, most=APP_TAIL):
         """The end of what was written to one of the app's files."""
         # The device has a folder of its own on the Mac, and a path given
         # for a file may be taken to lie in there.
@@ -657,8 +689,8 @@ class App:
                 with open(place, "rb") as file:
                     file.seek(0, os.SEEK_END)
                     size = file.tell()
-                    file.seek(max(0, size - APP_TAIL * 4))
-                    return file.read().decode("utf-8", "replace")[-APP_TAIL:]
+                    file.seek(max(0, size - most * 4))
+                    return file.read().decode("utf-8", "replace")[-most:]
             except OSError:
                 continue
         return ""
@@ -760,7 +792,12 @@ class App:
         runs = self.running()
         with self.lock:
             watched = self.watched
-        errors, crash = App.tail(APP_ERR), self.crash()
+        if ROUTE == "webdriver":
+            errors = App.tail(APP_ERR, CHATTER_TAIL)
+            errors = App.own(errors, len(errors) >= CHATTER_TAIL)[-APP_TAIL:]
+        else:
+            errors = App.tail(APP_ERR)
+        crash = self.crash()
         if crash:
             words = App.last_words(errors)
             if words and words not in crash["said"]:
@@ -1265,36 +1302,63 @@ class WebDriver:
         with self.lock:
             tree = wda("GET", f"/session/{self.session}/source?format=json", timeout=30)["value"]
         listed = []
+        screen = (0, 0, self.width, self.height)
 
-        def walk(node, depth):
+        def walk(node, depth, bar=False, switch=None):
+            """`bar` says that the node is part of a tab bar, and `switch` is
+            the listed switch it is a part of."""
             if not isinstance(node, dict) or depth > 80:
                 return
+            kind = kind_of(str(node.get("type") or ""))
             box = node.get("rect") or {}
+            entry = None
             if flagged(node.get("isVisible", True)) and all(
                     isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
-                name, value = node.get("label") or node.get("name"), node.get("value")
-                # An empty field: as on the other route.
-                placeholder = node.get("placeholderValue") or ""
-                if placeholder:
-                    if value == placeholder:
-                        value = ""
-                    name = name or placeholder
-                entry = listing(
-                    kind_of(str(node.get("type") or "")),
-                    name, value,
-                    (box["x"], box["y"], box["width"], box["height"]),
-                    (0, 0, self.width, self.height),
-                    disabled=not flagged(node.get("isEnabled", True)),
-                    selected=flagged(node.get("isSelected")),
-                    focused=flagged(node.get("isFocused")),
-                )
-                if entry:
-                    listed.append(entry)
+                if switch is not None:
+                    # A switch in a row is listed as the row, by the row's
+                    # name. A touch in the row's middle changes nothing: it
+                    # has to land on the part that is the switch itself.
+                    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                    if kind in SWITCHES and 0 <= x <= self.width and 0 <= y <= self.height:
+                        switch["touch_x"], switch["touch_y"] = round(x, 4), round(y, 4)
+                elif not bar or kind == "button":
+                    name, value = node.get("label") or node.get("name"), node.get("value")
+                    selected = flagged(node.get("isSelected"))
+                    if bar:
+                        # A tab is a button here, and "1" when it is open.
+                        kind, selected, value = "tab", selected or flagged(value), ""
+                    # An empty field: as on the other route.
+                    placeholder = node.get("placeholderValue") or ""
+                    if placeholder:
+                        if value == placeholder:
+                            value = ""
+                        name = name or placeholder
+                    entry = listing(
+                        kind, name, value,
+                        (box["x"], box["y"], box["width"], box["height"]),
+                        screen,
+                        disabled=not flagged(node.get("isEnabled", True)),
+                        selected=selected,
+                        focused=flagged(node.get("isFocused")),
+                    )
+                    if entry:
+                        listed.append(entry)
+            if entry and kind in WHOLE:
+                return
+            if entry and kind in SWITCHES:
+                switch = entry
+            before = len(listed)
             for child in node.get("children") or []:
-                walk(child, depth + 1)
+                walk(child, depth + 1, bar or kind == "tab bar", switch)
+            # Something the app describes, around a single thing of the same
+            # name, is that thing twice.
+            if entry and kind == "element" and any(
+                    (inner["label"], inner["value"]) == (entry["label"], entry["value"])
+                    for inner in listed[before:]):
+                listed.remove(entry)
 
         walk(tree, 0)
-        under_the_tab_bar(listed, (0, 0, self.width, self.height))
+        under_the_tab_bar(listed, screen)
         return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 
     def live(self, message):
@@ -1504,11 +1568,24 @@ def read_mjpeg():
             FRAMES.put(data, encode=True)
 
 
+def picture_size(png):
+    """The width and height written at the start of a PNG."""
+    if png[:8] != b"\x89PNG\r\n\x1a\n" or len(png) < 24:
+        raise ValueError("not a PNG")
+    return struct.unpack(">II", png[16:24])
+
+
 def snapshot():
-    """One picture of the screen: a small JPEG if macOS can convert it, or
-    else the full-size PNG that WebDriverAgent hands back."""
+    """One picture of the screen, for when the video stream has stopped: a
+    JPEG of the size the stream's pictures have, if macOS can convert it, or
+    else the full-size PNG that WebDriverAgent hands back.
+
+    The size matters. Positions are counted in the newest picture, and these
+    pictures used to be half the size of the stream's: a position read off
+    one was a different place in the next."""
     picture = base64.b64decode(wda("GET", "/screenshot")["value"])
     try:
+        longest = max(1, max(picture_size(picture)) * DEVICE.capture["scale"] // 100)
         with tempfile.TemporaryDirectory() as folder:
             source = os.path.join(folder, "screen.png")
             target = os.path.join(folder, "screen.jpg")
@@ -1516,7 +1593,7 @@ def snapshot():
                 file.write(picture)
             subprocess.run(
                 ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "50",
-                 "-Z", "1311", source, "--out", target],
+                 "-Z", str(longest), source, "--out", target],
                 check=True,
                 capture_output=True,
                 timeout=10,
