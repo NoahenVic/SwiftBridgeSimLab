@@ -144,6 +144,14 @@ func holdShift(_ down: Bool) {
     usleep(8_000)
 }
 
+/// Presses or releases one key, with the keys that are held at that moment.
+func hold(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+    event.flags = flags
+    event.post(tap: .cghidEventTap)
+    usleep(8_000)
+}
+
 /// Types what it can and returns how many characters had no key.
 func typeText(_ text: String) -> Int {
     var skipped = 0
@@ -208,6 +216,34 @@ func perform(_ line: String) -> Bool {
         }
         bringForward()
         key(CGKeyCode(code), flags)
+    case "chord":
+        // A key pressed while others are held, as a person presses Cmd+A on
+        // the device's keyboard. The Simulator goes by which keys are held
+        // down, so the held ones are pressed as keys themselves. (`key` with
+        // a modifier only marks the press, which is what a shortcut of the
+        // Simulator itself needs.)
+        guard let code = number(1), code >= 0, code < 128, parts.count > 2 else { return false }
+        var held: [(CGKeyCode, CGEventFlags)] = []
+        for name in parts[2].split(separator: "+") {
+            switch name {
+            case "cmd": held.append((55, .maskCommand))
+            case "shift": held.append((56, .maskShift))
+            case "alt": held.append((58, .maskAlternate))
+            case "ctrl": held.append((59, .maskControl))
+            default: return false
+            }
+        }
+        bringForward()
+        var flags = CGEventFlags()
+        for (modifier, flag) in held {
+            flags.insert(flag)
+            hold(modifier, true, flags)
+        }
+        key(CGKeyCode(code), flags)
+        for (modifier, flag) in held.reversed() {
+            flags.remove(flag)
+            hold(modifier, false, flags)
+        }
     case "text":
         guard parts.count > 1, let data = Data(base64Encoded: parts[1]),
               let text = String(data: data, encoding: .utf8)
@@ -259,9 +295,14 @@ func axText(_ value: AnyObject?) -> String {
     return String(text.prefix(400))
 }
 
+/// A yes or no. The Mac's own elements give a truth value, the device's
+/// give the number 1 or 0, and both are taken.
 func axFlag(_ value: AnyObject?) -> Bool? {
-    guard let value = value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
-    return (value as? NSNumber)?.boolValue
+    guard let value = value else { return nil }
+    if CFGetTypeID(value) == CFBooleanGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID() {
+        return (value as? NSNumber)?.boolValue
+    }
+    return nil
 }
 
 func axPoint(_ value: AnyObject?) -> CGPoint? {
@@ -283,34 +324,6 @@ func axFrame(_ position: AnyObject?, _ size: AnyObject?) -> CGRect? {
           origin.x.isFinite, origin.y.isFinite, extent.width.isFinite, extent.height.isFinite
     else { return nil }
     return CGRect(origin: origin, size: extent)
-}
-
-/// PROBE: every attribute an element has, as text.
-func axProbe(_ element: AXUIElement) -> [String: String] {
-    var out: [String: String] = [:]
-    var names: CFArray?
-    if AXUIElementCopyAttributeNames(element, &names) == .success, let all = names as? [String] {
-        for name in all {
-            if name == "AXChildren" || name == "AXParent" || name == "AXWindow" || name == "AXTopLevelUIElement" {
-                continue
-            }
-            if let value = axValue(element, name) {
-                out[name] = String(String(describing: value).prefix(160))
-            } else {
-                out[name] = "(none)"
-            }
-        }
-    }
-    var actions: CFArray?
-    if AXUIElementCopyActionNames(element, &actions) == .success, let all = actions as? [String] {
-        out["(actions)"] = all.joined(separator: ",")
-    }
-    var parameterized: CFArray?
-    if AXUIElementCopyParameterizedAttributeNames(element, &parameterized) == .success,
-       let all = parameterized as? [String] {
-        out["(parameterized)"] = all.joined(separator: ",")
-    }
-    return out
 }
 
 /// Everything macOS accessibility says is in the device window: the window's
@@ -344,7 +357,7 @@ func screenElements() -> [String: Any]? {
     let names = [
         "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue",
         "AXHelp", "AXIdentifier", "AXPosition", "AXSize", "AXEnabled", "AXFocused",
-        "AXSelected", "AXChildren", "AXActivationPoint",
+        "AXSelected", "AXChildren", "AXActivationPoint", "AXPlaceholderValue",
     ]
     // A screen has a few dozen elements. The limits are for one that never
     // ends, such as a list that makes its rows as they are asked for.
@@ -465,6 +478,10 @@ func screenElements() -> [String: Any]? {
             entry["width"] = Double(frame.width)
             entry["height"] = Double(frame.height)
         }
+        // What an empty field shows in place of text. The device gives it
+        // as the field's value too, so it is told apart here.
+        let placeholder = axText(values[15])
+        if !placeholder.isEmpty { entry["placeholder"] = placeholder }
         if let enabled = axFlag(values[10]) { entry["enabled"] = enabled }
         if let focused = axFlag(values[11]) { entry["focused"] = focused }
         if let selected = axFlag(values[12]) { entry["selected"] = selected }
@@ -473,10 +490,6 @@ func screenElements() -> [String: Any]? {
         if let touch = axPoint(values[14]) {
             entry["touch_x"] = Double(touch.x)
             entry["touch_y"] = Double(touch.y)
-        }
-        if onDevice, ProcessInfo.processInfo.environment["SIM_PROBE"] != nil,
-           role == "AXButton" || role == "AXTextField" {
-            entry["probe"] = axProbe(element)
         }
         found.append(entry)
 

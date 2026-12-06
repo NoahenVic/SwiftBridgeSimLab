@@ -137,7 +137,7 @@ UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
 FRAME_START = b"\x00\x00\x01\x09"
 
 # macOS key codes for the keys that are not text.
-KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H = 36, 48, 51, 4
+KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H, KEY_A = 36, 48, 51, 4, 0
 KEYS_BY_CHARACTER = {"\n": KEY_RETURN, "\r": KEY_RETURN, "\t": KEY_TAB, "\b": KEY_DELETE}
 MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 
@@ -632,33 +632,10 @@ class Window:
         """Everything macOS accessibility says is in the Simulator's window,
         in the order it is met, each with how deep it lies."""
         with self.reading:
-            found = subprocess.run(
-                [HELPER, "elements"], capture_output=True, timeout=25, env=dict(os.environ, SIM_PROBE="1")
-            )
+            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
         if found.returncode != 0:
             raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
-        seen = json.loads(found.stdout)
-        for element in seen["elements"]:
-            if "probe" in element:
-                log("PROBE " + json.dumps({
-                    "label": element["label"], "value": element["value"], "role": element["role"],
-                    "probe": element.pop("probe"),
-                }, sort_keys=True))
-        if not getattr(self, "explored", False):
-            self.explored = True
-            for command in (
-                ["xcrun", "simctl", "help", "launch"],
-                ["bash", "-c", "ls -la ~/Library/Logs/DiagnosticReports 2>&1 | tail -15"],
-                ["bash", "-c", "ls ~/Library/Developer/CoreSimulator/Devices/$SIM_UDID/data/Library/Logs 2>&1 | tail -15"],
-                ["bash", "-c", "ls $RUNNER_TEMP 2>&1 | tail -40"],
-            ):
-                try:
-                    out = subprocess.run(command, capture_output=True, timeout=20)
-                    said = (out.stdout + out.stderr).decode("utf-8", "replace")
-                    log("EXPLORE " + " ".join(command) + "\n" + said[-3500:])
-                except Exception as error:
-                    log("EXPLORE failed " + " ".join(command) + ": " + str(error))
-        return seen
+        return json.loads(found.stdout)
 
     def elements(self):
         """What is on the device's screen, by name: each element that has a
@@ -726,8 +703,17 @@ class Window:
             if kind == "tab":
                 # A tab says whether it is the open one as a 1 or a 0.
                 value, selected = "", selected or value == "1"
+            name = element["label"] or element["title"]
+            placeholder = element.get("placeholder") or ""
+            if placeholder:
+                # An empty field gives what it asks for as what it holds.
+                # It holds nothing then, and a field without a name of its
+                # own goes by what it asks for, filled or not.
+                if value == placeholder:
+                    value = ""
+                name = name or placeholder
             entry = listing(
-                kind, element["label"] or element["title"], value,
+                kind, name, value,
                 placed(element), (left, top, left + width, top + height),
                 touch=touched(element),
                 disabled=element.get("enabled") is False,
@@ -799,6 +785,13 @@ class Window:
             self.send(f"key {code}")
         if written:
             self.send("text " + base64.b64encode(written.encode()).decode())
+
+    def clear(self):
+        """Empties the field that has the keyboard: everything in it is
+        selected, as Cmd+A does on a keyboard, and deleted."""
+        self.send(f"chord {KEY_A} cmd")
+        time.sleep(0.15)
+        self.send(f"key {KEY_DELETE}")
 
     def home(self):
         self.send(f"key {KEY_H} cmd+shift")
@@ -928,6 +921,15 @@ class WebDriver:
     def type(self, text):
         self.post("/wda/keys", {"value": list(text)})
 
+    def clear(self):
+        """Empties the field that has the keyboard."""
+        with self.lock:
+            field = wda("GET", f"/session/{self.session}/element/active")["value"]
+            name = field.get("ELEMENT") or field.get("element-6066-11e4-a52e-4f735466cecf")
+            if not name:
+                raise ValueError("no field has the keyboard")
+            wda("POST", f"/session/{self.session}/element/{name}/clear", {})
+
     def home(self):
         self.post("/wda/pressButton", {"name": "home"})
 
@@ -944,9 +946,16 @@ class WebDriver:
             box = node.get("rect") or {}
             if flagged(node.get("isVisible", True)) and all(
                     isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
+                name, value = node.get("label") or node.get("name"), node.get("value")
+                # An empty field: as on the other route.
+                placeholder = node.get("placeholderValue") or ""
+                if placeholder:
+                    if value == placeholder:
+                        value = ""
+                    name = name or placeholder
                 entry = listing(
                     kind_of(str(node.get("type") or "")),
-                    node.get("label") or node.get("name"), node.get("value"),
+                    name, value,
                     (box["x"], box["y"], box["width"], box["height"]),
                     (0, 0, self.width, self.height),
                     disabled=not flagged(node.get("isEnabled", True)),
@@ -1474,6 +1483,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < len(text) <= MAX_TEXT:
                 raise ValueError("text must be 1 to 200 characters")
             DEVICE.type(text)
+        elif path == "/clear":
+            DEVICE.clear()
         elif path == "/home":
             DEVICE.home()
         elif path == "/tune":

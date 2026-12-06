@@ -216,6 +216,27 @@ assert tabs == [
     ("search field", "", "build, sim, doctor", False),
 ], tabs
 
+# A field says what it asks for apart from what it holds. Empty, it holds
+# nothing; filled, it still goes by what it asks for. A button that cannot be
+# used says so with a 0.
+fields = [
+    seen(2, "AXTextField", "", "", "Email", (687, 651, 260, 22), placeholder="Email"),
+    seen(2, "AXTextField", "", "", "robin@example.com", (687, 711, 260, 22), placeholder="Email"),
+    seen(2, "AXTextField", "", "Name", "Robin", (687, 771, 260, 22), placeholder="First name"),
+    seen(2, "AXButton", "", "Add", "", (639, 831, 322, 50), enabled=False),
+    seen(2, "AXButton", "", "Cancel", "", (639, 891, 322, 50), enabled=True),
+]
+window.read_window = reading([{"elements": chrome + fields + after, "cut": False}])
+found = window.elements()["elements"]
+told = [(e["kind"], e["label"], e["value"], e.get("disabled", False)) for e in found]
+assert told == [
+    ("text field", "Email", "", False),
+    ("text field", "Email", "robin@example.com", False),
+    ("text field", "Name", "Robin", False),
+    ("button", "Add", "", True),
+    ("button", "Cancel", "", False),
+], told
+
 # A window without a device is an error, not an empty screen.
 window.read_window = lambda: {"elements": after, "cut": False}
 try:
