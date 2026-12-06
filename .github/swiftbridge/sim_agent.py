@@ -1405,18 +1405,6 @@ NO_DEVICE = re.compile(
 )
 
 
-HACK_TRIES = [0]
-
-
-def hacked(command):
-    HACK_TRIES[0] += 1
-    if HACK_TRIES[0] in (1, 3, 4):
-        log(f"TEST BUILD: xcodebuild run {HACK_TRIES[0]} is sent to a device that does not exist")
-        return ["id=00000000-0000-0000-0000-000000000000" if part.startswith("id=") else part
-                for part in command]
-    return command
-
-
 def device_not_found(output):
     """What xcodebuild wrote when it did not find the simulator it was to
     build for: the line that says so and the one that says why. Nothing
@@ -1579,7 +1567,7 @@ class Rebuild:
             "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
         ]
         try:
-            return self.step("Compiling", hacked(command), 900)
+            return self.step("Compiling", command, 900)
         except BuildFailed as failure:
             if not device_not_found(failure.output):
                 raise
@@ -1590,7 +1578,7 @@ class Rebuild:
                 log("  " + line[:200])
         time.sleep(DEVICE_PAUSE)
         try:
-            return self.step("Compiling, a second time", hacked(command), 900)
+            return self.step("Compiling, a second time", command, 900)
         except BuildFailed as failure:
             said = device_not_found(failure.output)
             if not said:
