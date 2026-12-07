@@ -275,6 +275,20 @@ jobs:
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
           # "com.example.app: 12345": the number is the app's process.
           echo "APP_PID=${LAUNCHED##*: }" >> "$GITHUB_ENV"
+          # TEST BUILD: what keeps the Mac busy, every 5 seconds for 8 minutes,
+          # and how long one small picture of the screen takes.
+          (
+            for i in $(seq 1 96); do
+              echo "== $(date +%H:%M:%S) load $(sysctl -n vm.loadavg)"
+              ps -Aro pcpu,comm | head -n 7 | tail -n 6 | sed -E 's#/[^ ]*/##' | cut -c1-70
+              if [ $(( i % 3 )) -eq 0 ]; then
+                BEGAN=$(perl -MTime::HiRes=time -e 'printf "%.1f", time')
+                perl -e 'alarm 20; exec @ARGV' screencapture -x -R 0,0,300,300 -t jpg "$RUNNER_TEMP/probe.jpg" > /dev/null 2>&1
+                echo "   picture: exit $? after $(perl -MTime::HiRes=time -e "printf '%.1f', time - $BEGAN") s"
+              fi
+              sleep 5
+            done
+          ) > "$RUNNER_TEMP/load.log" 2>&1 &
 
       # The fast way to see and touch the simulator is its own window on the
       # Mac's screen: the screen is recorded, and clicks and keys are sent to
@@ -520,6 +534,7 @@ jobs:
         if: always()
         run: |
           echo "--- agent"; cat "$RUNNER_TEMP/agent.log" 2>/dev/null || true
+          echo "--- load"; cat "$RUNNER_TEMP/load.log" 2>/dev/null || true
           echo "--- helper"; tail -n 5 "$RUNNER_TEMP/helper.log" 2>/dev/null || true
           echo "--- tools"; tail -n 5 "$RUNNER_TEMP/tools.log" 2>/dev/null || true
           echo "--- tunnel"; tail -n 20 "$RUNNER_TEMP/tunnel.log" 2>/dev/null | sed -E 's#https://[a-z0-9-]*\.trycloudflare\.com#https://<hidden>.trycloudflare.com#g' || true
