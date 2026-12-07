@@ -501,7 +501,7 @@ jobs:
             fi
             sleep 1
           done
-          SAID=$(grep "settled" "$RUNNER_TEMP/agent.log" 2> /dev/null | tail -n 1 | cut -d ' ' -f 2-)
+          SAID=$(grep "settled" "$RUNNER_TEMP/agent.log" 2> /dev/null | tail -n 1 | cut -d ' ' -f 2- || true)
           echo "${SAID:-The agent did not say whether the simulator answers quickly; the session opens all the same}"
 
       - name: Open session
