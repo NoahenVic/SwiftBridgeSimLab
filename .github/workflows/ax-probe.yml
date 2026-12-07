@@ -1,0 +1,64 @@
+name: List probe
+
+on:
+  push:
+    branches: [ax-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: First list after ${{ matrix.first_list }} s
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        first_list: [0, 240]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the app and the helper
+        run: |
+          swiftc -O -o "$RUNNER_TEMP/sim_screen" .github/swiftbridge/sim_screen.swift
+          command -v xcodegen > /dev/null || brew install xcodegen
+          xcodegen generate --quiet
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          found = [d for devices in json.load(sys.stdin)['devices'].values() for d in devices if d['name'] == 'iPhone 17 Pro']
+          print(found[-1]['udid'])
+          ")
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+          xcodebuild -project Skyline.xcodeproj -scheme Skyline -configuration Debug \
+            -destination "id=$UDID" -derivedDataPath build -quiet CODE_SIGNING_ALLOWED=NO build
+
+      - name: Boot, install and launch
+        run: |
+          xcrun simctl boot "$SIM_UDID"
+          xcrun simctl bootstatus "$SIM_UDID" -b > /dev/null
+          echo "booted at $(date +%H:%M:%S)"
+          APP=$(find build/Build/Products/Debug-iphonesimulator -maxdepth 1 -name "*.app" | head -n 1)
+          xcrun simctl install "$SIM_UDID" "$APP"
+          xcrun simctl launch "$SIM_UDID" com.example.Skyline
+          echo "launched at $(date +%H:%M:%S)"
+
+      - name: Open the Simulator window
+        run: |
+          HELPER="$RUNNER_TEMP/sim_screen"
+          "$HELPER" check
+          "$HELPER" display 1600 1200 || true
+          defaults write com.apple.dock autohide -bool true || true
+          killall Dock > /dev/null 2>&1 || true
+          open -a Simulator --args -CurrentDeviceUDID "$SIM_UDID"
+          for attempt in $(seq 1 90); do
+            "$HELPER" window > /dev/null 2>&1 && break
+            sleep 1
+          done
+          sleep 2
+          echo "key 19 cmd" | "$HELPER" serve > /dev/null || true
+          sleep 2
+          echo "window at $(date +%H:%M:%S): $("$HELPER" window)"
+
+      - name: Probe
+        run: bash probe.sh ${{ matrix.first_list }}
