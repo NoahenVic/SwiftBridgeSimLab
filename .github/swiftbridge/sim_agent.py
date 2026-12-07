@@ -50,7 +50,25 @@ MJPEG = "http://127.0.0.1:9100"
 TOKEN = os.environ.get("SESSION_TOKEN", "")
 # Creating this file tells the workflow to end the session.
 STOP_FILE = os.environ.get("STOP_FILE", "/tmp/swiftbridge-stop")
-SESSION_ENDS = float(os.environ.get("SESSION_ENDS", "0"))
+# When the session ends, in seconds since 1970. The workflow writes it into
+# this file at the moment it opens the session, which is after this agent
+# has started: the time it takes to get ready is not the session's time.
+SESSION_ENDS_FILE = os.environ.get("SESSION_ENDS_FILE", "")
+# Whether the session is to open only once the simulator answers quickly.
+# Whoever reads the screen's list asks for that: an agent. A person watching
+# the video never asks for the list, and is better off seeing it sooner.
+SETTLE = os.environ.get("SETTLE", "") == "true"
+# The device starts describing its screen when it is first asked to. On a
+# Mac with three cores, still busy with what a simulator does after it has
+# booted, that start took 16 to 72 seconds, and for up to a minute after it
+# a picture of the screen took 6 to 26 seconds or did not come; after that
+# a list came within 3 seconds and a picture within 2. So the device is
+# asked before the session opens, until a list and a picture both come this
+# quickly, this many times in a row, or until this long has passed.
+SETTLE_LIST = 4.0
+SETTLE_PICTURE = 3.0
+SETTLE_ROUNDS = 3
+SETTLE_LIMIT = 180
 
 # How the simulator is reached, and the helper that the "window" way uses.
 ROUTE = os.environ.get("SCREEN_ROUTE", "webdriver")
@@ -972,17 +990,66 @@ class Window:
                 if time.time() - FRAMES.wanted > 3 or not self.id:
                     time.sleep(0.2)
                     continue
-                area = f"{self.left},{self.top},{self.width},{self.height}"
                 try:
-                    subprocess.run(
-                        ["screencapture", "-x", "-R", area, "-t", "jpg", target],
-                        check=True, capture_output=True, timeout=15,
-                    )
-                    with open(target, "rb") as file:
-                        FRAMES.put(file.read())
+                    FRAMES.put(self.picture(target))
                 except Exception as error:
                     log(f"picture failed: {error}")
                     time.sleep(1)
+
+    def picture(self, target):
+        """One picture of the window, written to `target` and handed back."""
+        area = f"{self.left},{self.top},{self.width},{self.height}"
+        subprocess.run(
+            ["screencapture", "-x", "-R", area, "-t", "jpg", target],
+            check=True, capture_output=True, timeout=15,
+        )
+        with open(target, "rb") as file:
+            return file.read()
+
+    def settle(self):
+        """Asks the device for its screen and takes pictures of it until both
+        come quickly, and writes to the log how that went. The workflow waits
+        for that line before it opens the session."""
+        began = time.time()
+        quick, rounds, listed, pictured = 0, 0, None, None
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "settle.jpg")
+            while quick < SETTLE_ROUNDS and time.time() - began < SETTLE_LIMIT:
+                rounds += 1
+                # A screen that names nothing has no list to wait for: once
+                # the device has been given its time to start, pictures
+                # alone count.
+                if not self.silent:
+                    listed = self.timed(self.elements)
+                pictured = self.timed(lambda: self.picture(target))
+                list_came = self.silent or (listed is not None and listed <= SETTLE_LIST)
+                if list_came and pictured is not None and pictured <= SETTLE_PICTURE:
+                    quick += 1
+                else:
+                    quick = 0
+                    time.sleep(1)
+        took = "the screen names nothing" if self.silent else f"the list took {self.seconds(listed)}"
+        took += f" and a picture {self.seconds(pictured)}"
+        waited = time.time() - began
+        if quick >= SETTLE_ROUNDS:
+            log(f"settled after {waited:.0f} s and {rounds} tries: {took}")
+        else:
+            log(f"not settled after {waited:.0f} s and {rounds} tries: {took}; the session opens all the same")
+
+    @staticmethod
+    def timed(work):
+        """How long `work` took, or nothing when it did not come to an end:
+        the device has not described its screen yet, or the Mac was too busy."""
+        began = time.time()
+        try:
+            work()
+        except Exception:
+            return None
+        return time.time() - began
+
+    @staticmethod
+    def seconds(took):
+        return "too long" if took is None else f"{took:.1f} s"
 
     # Reading
 
@@ -1367,6 +1434,10 @@ class WebDriver:
     def live(self, message):
         raise ValueError("live input needs the window route")
 
+    def settle(self):
+        # Not measured on this route, so nothing is waited for.
+        log("settled: this route is not waited for")
+
 
 class BuildFailed(Exception):
     """A step of a rebuild failed; `lines` say why, in a few lines. `output`
@@ -1727,7 +1798,22 @@ def encode_pictures():
         time.sleep(2)
 
 
+def session_ends():
+    """When the session ends, or 0 while the workflow has not opened it."""
+    try:
+        with open(SESSION_ENDS_FILE) as file:
+            return float(file.read().strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
 def watch_idle():
+    global last_seen
+    # Before the session is open nobody can come, so that time is not time
+    # in which nobody came.
+    while SESSION_ENDS_FILE and not session_ends():
+        time.sleep(1)
+    last_seen = max(last_seen, time.time())
     while True:
         time.sleep(5)
         if time.time() - last_seen > IDLE_SECONDS:
@@ -1823,7 +1909,7 @@ class Handler(BaseHTTPRequestHandler):
                     # GitHub hands out Macs with three cores and with five,
                     # and big animations are only smooth on the larger.
                     "cores": os.cpu_count() or 0,
-                    "seconds_left": max(0, int(SESSION_ENDS - time.time())),
+                    "seconds_left": max(0, int(session_ends() - time.time())),
                     "video": VIDEO.codec is not None,
                     "pictures_per_second": PICTURES.per_second(),
                     "video_frames_per_second": ENCODED.per_second(),
@@ -2017,6 +2103,8 @@ def main():
     log(f"simulator reached by {ROUTE}: {DEVICE.width}x{DEVICE.height}")
 
     DEVICE.run()
+    if SETTLE:
+        threading.Thread(target=DEVICE.settle, daemon=True).start()
     threading.Thread(target=watch_idle, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.

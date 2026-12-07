@@ -27,6 +27,10 @@ on:
         description: Longest the session may stay open
         required: false
         default: "10"
+      settle:
+        description: Open the session only once the simulator answers quickly
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -46,6 +50,7 @@ jobs:
       SCHEME: ${{ inputs.scheme }}
       DEVICE: ${{ inputs.device }}
       MINUTES: ${{ inputs.minutes }}
+      SETTLE: ${{ inputs.settle }}
       # The WebDriverAgent release used when the Simulator's window cannot be.
       WDA_VERSION: v16.15.3
     steps:
@@ -275,20 +280,6 @@ jobs:
           echo "APP_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
           # "com.example.app: 12345": the number is the app's process.
           echo "APP_PID=${LAUNCHED##*: }" >> "$GITHUB_ENV"
-          # TEST BUILD: what keeps the Mac busy, every 5 seconds for 8 minutes,
-          # and how long one small picture of the screen takes.
-          (
-            for i in $(seq 1 96); do
-              echo "== $(date +%H:%M:%S) load $(sysctl -n vm.loadavg)"
-              ps -Aro pcpu,comm | head -n 7 | tail -n 6 | sed -E 's#/[^ ]*/##' | cut -c1-70
-              if [ $(( i % 3 )) -eq 0 ]; then
-                BEGAN=$(perl -MTime::HiRes=time -e 'printf "%.1f", time')
-                perl -e 'alarm 20; exec @ARGV' screencapture -x -R 0,0,300,300 -t jpg "$RUNNER_TEMP/probe.jpg" > /dev/null 2>&1
-                echo "   picture: exit $? after $(perl -MTime::HiRes=time -e "printf '%.1f', time - $BEGAN") s"
-              fi
-              sleep 5
-            done
-          ) > "$RUNNER_TEMP/load.log" 2>&1 &
 
       # The fast way to see and touch the simulator is its own window on the
       # Mac's screen: the screen is recorded, and clicks and keys are sent to
@@ -436,7 +427,7 @@ jobs:
             echo "The video encoder is not installed; the session will show single pictures"
           fi
 
-      - name: Open session
+      - name: Start the session's agent
         env:
           # A secret, so it never appears in logs. The CLI sets it per session.
           SESSION_TOKEN: ${{ secrets.SWIFTBRIDGE_SESSION_TOKEN }}
@@ -445,11 +436,6 @@ jobs:
             echo "error: the SWIFTBRIDGE_SESSION_TOKEN secret is not set"
             exit 1
           fi
-          case "$MINUTES" in
-            ''|*[!0-9]*) MINUTES=10 ;;
-          esac
-          if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
-          if [ "$MINUTES" -gt 30 ]; then MINUTES=30; fi
 
           # The tunnel was started in the background a while ago. Where
           # Cloudflare keeps refusing it, the tries end by themselves, with
@@ -471,11 +457,10 @@ jobs:
             exit 1
           fi
 
-          # The clock starts now, so the wait so far does not eat into the
-          # session.
-          export SESSION_ENDS=$(( $(date +%s) + MINUTES * 60 ))
+          # The agent learns when the session ends from this file, which is
+          # written when the session opens, further down.
+          export SESSION_ENDS_FILE="$RUNNER_TEMP/session.ends"
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
-          echo "SESSION_ENDS=$SESSION_ENDS" >> "$GITHUB_ENV"
           echo "STOP_FILE=$STOP_FILE" >> "$GITHUB_ENV"
 
           nohup python3 .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
@@ -499,6 +484,40 @@ jobs:
               sleep 1
             done
           fi
+
+      # Whoever reads the screen's list, as an agent does, asks for this. A
+      # device starts describing its screen when it is first asked to, and on
+      # a Mac with three cores that start keeps everything busy for a minute
+      # or two, in which a picture takes many seconds or does not come. So
+      # the agent beside the simulator asks now, and the session opens once a
+      # list and a picture both come quickly. A person watching the video
+      # never asks for the list, and gets the session at once.
+      - name: Wait for the simulator to answer quickly
+        if: inputs.settle == 'true'
+        run: |
+          for attempt in $(seq 1 200); do
+            if grep -q "settled" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          SAID=$(grep "settled" "$RUNNER_TEMP/agent.log" 2> /dev/null | tail -n 1 | cut -d ' ' -f 2-)
+          echo "${SAID:-The agent did not say whether the simulator answers quickly; the session opens all the same}"
+
+      - name: Open session
+        run: |
+          case "$MINUTES" in
+            ''|*[!0-9]*) MINUTES=10 ;;
+          esac
+          if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
+          if [ "$MINUTES" -gt 30 ]; then MINUTES=30; fi
+
+          # The clock starts now, so the wait so far does not eat into the
+          # session.
+          SESSION_ENDS=$(( $(date +%s) + MINUTES * 60 ))
+          echo "$SESSION_ENDS" > "$RUNNER_TEMP/session.ends"
+          echo "SESSION_ENDS=$SESSION_ENDS" >> "$GITHUB_ENV"
+          URL=$(cat "$RUNNER_TEMP/tunnel.url")
 
           mkdir -p session
           jq -n --arg url "$URL" --arg device "$SIM_NAME" --arg runtime "$SIM_RUNTIME" \
@@ -534,7 +553,6 @@ jobs:
         if: always()
         run: |
           echo "--- agent"; cat "$RUNNER_TEMP/agent.log" 2>/dev/null || true
-          echo "--- load"; cat "$RUNNER_TEMP/load.log" 2>/dev/null || true
           echo "--- helper"; tail -n 5 "$RUNNER_TEMP/helper.log" 2>/dev/null || true
           echo "--- tools"; tail -n 5 "$RUNNER_TEMP/tools.log" 2>/dev/null || true
           echo "--- tunnel"; tail -n 20 "$RUNNER_TEMP/tunnel.log" 2>/dev/null | sed -E 's#https://[a-z0-9-]*\.trycloudflare\.com#https://<hidden>.trycloudflare.com#g' || true
