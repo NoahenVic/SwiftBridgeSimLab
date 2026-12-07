@@ -60,7 +60,7 @@ SESSION_ENDS_FILE = os.environ.get("SESSION_ENDS_FILE", "")
 SETTLE = os.environ.get("SETTLE", "") == "true"
 # The device starts describing its screen when it is first asked to. On a
 # Mac with three cores, still busy with what a simulator does after it has
-# booted, that start took 16 to 72 seconds, and for up to a minute after it
+# booted, that start took 16 to 148 seconds, and for up to a minute after it
 # a picture of the screen took 6 to 26 seconds or did not come; after that
 # a list came within 3 seconds and a picture within 2. So the device is
 # asked before the session opens, until a list and a picture both come this
@@ -68,7 +68,10 @@ SETTLE = os.environ.get("SETTLE", "") == "true"
 SETTLE_LIST = 4.0
 SETTLE_PICTURE = 3.0
 SETTLE_ROUNDS = 3
-SETTLE_LIMIT = 180
+SETTLE_LIMIT = 240
+# How long the device is left alone between two looks while it does not
+# answer quickly. Looking is work for a Mac that has none to spare then.
+SETTLE_PAUSE = 4
 
 # How the simulator is reached, and the helper that the "window" way uses.
 ROUTE = os.environ.get("SCREEN_ROUTE", "webdriver")
@@ -1016,23 +1019,27 @@ class Window:
             target = os.path.join(folder, "settle.jpg")
             while quick < SETTLE_ROUNDS and time.time() - began < SETTLE_LIMIT:
                 rounds += 1
-                # A screen that names nothing has no list to wait for: once
-                # the device has been given its time to start, pictures
-                # alone count.
-                if not self.silent:
-                    listed = self.timed(self.elements)
+                # One look, without the looking again that an answer to
+                # somebody waits with.
+                listed = self.timed(lambda: self.elements(patience=0))
+                if not self.described:
+                    # Nothing to take a picture of yet either.
+                    quick = 0
+                    time.sleep(SETTLE_PAUSE)
+                    continue
                 pictured = self.timed(lambda: self.picture(target))
-                list_came = self.silent or (listed is not None and listed <= SETTLE_LIST)
-                if list_came and pictured is not None and pictured <= SETTLE_PICTURE:
+                if listed is not None and listed <= SETTLE_LIST and pictured is not None and pictured <= SETTLE_PICTURE:
                     quick += 1
                 else:
                     quick = 0
-                    time.sleep(1)
-        took = "the screen names nothing" if self.silent else f"the list took {self.seconds(listed)}"
-        took += f" and a picture {self.seconds(pictured)}"
+                    time.sleep(SETTLE_PAUSE)
         waited = time.time() - began
+        took = f"the list took {self.seconds(listed)} and a picture {self.seconds(pictured)}"
         if quick >= SETTLE_ROUNDS:
             log(f"settled after {waited:.0f} s and {rounds} tries: {took}")
+        elif not self.described:
+            log(f"not settled after {waited:.0f} s and {rounds} tries: "
+                "the device has not described its screen; the session opens all the same")
         else:
             log(f"not settled after {waited:.0f} s and {rounds} tries: {took}; the session opens all the same")
 
@@ -1062,12 +1069,15 @@ class Window:
             raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
         return json.loads(found.stdout)
 
-    def elements(self):
+    def elements(self, patience=None):
         """What is on the device's screen, by name: each element that has a
         name or can be touched, with where it is as fractions of the picture.
 
         The Simulator passes the device's accessibility on to the Mac, so the
-        helper reads it from the Simulator's window like any Mac app's."""
+        helper reads it from the Simulator's window like any Mac app's.
+
+        An empty screen is looked at again for as many seconds as `patience`
+        says, or for as long as fits the device when it says nothing."""
         # An empty screen is asked about again. Between two screens of the
         # app that is over in a moment. Before the device has ever described
         # its screen it was measured at 9 seconds, and can be more.
@@ -1081,7 +1091,7 @@ class Window:
         # described a screen before, or that has been silent for so long that
         # another few seconds are unlikely to change it.
         starting = not self.described and not self.silent
-        until = began + (ELEMENTS_WAIT if starting else 5)
+        until = began + ((ELEMENTS_WAIT if starting else 5) if patience is None else patience)
         while True:
             seen = self.read_window()
             screen, inside = device_part(seen["elements"])
