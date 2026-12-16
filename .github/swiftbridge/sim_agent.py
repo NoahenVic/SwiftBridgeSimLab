@@ -1029,6 +1029,11 @@ class Window:
         ]
         if self.edge:
             source[:0] = ["-probesize", "32", "-fpsprobesize", "0"]
+        elif (os.environ.get("SCREEN_HOST") == "simulator"
+              and os.environ.get("SIM_NAME", "").startswith("iPhone ")
+              and os.cpu_count() == 3):
+            source[:0] = ["-filter_threads", "1"]
+            source.extend(["-threads:v", "1"])
         encoder = subprocess.Popen(
             encoder_command(source, rate if self.edge else WINDOW_RATE * 2),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
