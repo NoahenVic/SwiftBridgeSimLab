@@ -264,9 +264,14 @@ jobs:
             build
 
       - name: Boot simulator
-        timeout-minutes: 5
+        timeout-minutes: ${{ inputs.runner == 'macos-26-intel' && 7 || 5 }}
         run: |
-          python3 .github/swiftbridge/sim_runtime.py boot-live
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            # Keep the real boot check and expose its stages on the slower Intel host.
+            xcrun simctl bootstatus "$SIM_UDID" -b
+          else
+            python3 .github/swiftbridge/sim_runtime.py boot-live
+          fi
 
       - name: Install and launch
         timeout-minutes: 5
