@@ -2069,6 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.upgrade():
             return
 
+        print(f"SB_VIDEO_OPEN {time.monotonic() - VIDEO.began:.4f} {VIDEO.number}", flush=True)
         number = 0
         named = None
         try:
@@ -2171,7 +2172,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"ok": True})
 
 
-def main():
+def main(serve=None):
     # Fail closed: without a proper token, serve nothing at all.
     if len(TOKEN) < 32:
         log("no session token, refusing to start")
@@ -2190,11 +2191,23 @@ def main():
     log(f"simulator reached by {ROUTE}: {DEVICE.width}x{DEVICE.height}")
 
     DEVICE.run()
+
+    def sample_frames():
+        while not os.path.exists(STOP_FILE):
+            with VIDEO.changed:
+                number, generation = VIDEO.number, VIDEO.generation
+            print(f"SB_FRAMES {time.monotonic() - VIDEO.began:.4f} {number} {generation} "
+                  f"{ENCODED.per_second()} {DEVICE.width} {DEVICE.height} {int(time.time())}", flush=True)
+            time.sleep(1)
+
+    threading.Thread(target=sample_frames, daemon=True).start()
     if SETTLE:
         threading.Thread(target=DEVICE.settle, daemon=True).start()
     threading.Thread(target=watch_idle, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.
+    if serve is not None:
+        return serve(Handler, TOKEN, PORT)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
     log(f"agent listening on port {PORT}")

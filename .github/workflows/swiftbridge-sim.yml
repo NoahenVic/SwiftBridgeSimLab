@@ -31,6 +31,10 @@ on:
         description: Open the session only once the simulator answers quickly
         required: false
         default: "false"
+      allow_pinggy:
+        description: Allow a temporary Pinggy TLS backup when Cloudflare fails
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -388,6 +392,7 @@ jobs:
         env:
           # A secret, so it never appears in logs. The CLI sets it per session.
           SESSION_TOKEN: ${{ secrets.SWIFTBRIDGE_SESSION_TOKEN }}
+          ALLOW_PINGGY: ${{ inputs.allow_pinggy }}
         run: |
           if [ -z "$SESSION_TOKEN" ]; then
             echo "error: the SWIFTBRIDGE_SESSION_TOKEN secret is not set"
@@ -402,14 +407,14 @@ jobs:
               break
             fi
             if [ "$attempt" -eq 10 ]; then
+              if [ "$ALLOW_PINGGY" = true ]; then break; fi
               echo "Cloudflare has not opened the tunnel yet; still asking"
             fi
             sleep 1
           done
           URL=$(cat "$RUNNER_TEMP/tunnel.url" 2> /dev/null || true)
-          if [ -z "$URL" ]; then
+          if [ -z "$URL" ] && [ "$ALLOW_PINGGY" != true ]; then
             grep "did not open" "$RUNNER_TEMP/tools.log" || true
-            tail -n 2 "$RUNNER_TEMP/tunnel.log" 2> /dev/null || true
             echo "error: Cloudflare did not open a tunnel"
             exit 1
           fi
@@ -420,16 +425,18 @@ jobs:
           export STOP_FILE="$RUNNER_TEMP/swiftbridge-stop"
           echo "STOP_FILE=$STOP_FILE" >> "$GITHUB_ENV"
 
-          nohup python3 -B .github/swiftbridge/sim_agent.py > "$RUNNER_TEMP/agent.log" 2>&1 &
+          test -r .github/swiftbridge/sim_agent.py
+          nohup python3 -B .github/swiftbridge/sim_tunnel.py > "$RUNNER_TEMP/agent.log" 2>&1 &
+          AGENT_PID=$!
           for attempt in $(seq 1 90); do
-            if grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
+            if grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null || ! kill -0 "$AGENT_PID" 2>/dev/null; then
               break
             fi
             sleep 1
           done
           if ! grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
             echo "--- agent"; cat "$RUNNER_TEMP/agent.log" || true
-            echo "error: the agent beside the simulator did not start"
+            echo "error: could not start the agent on a verified tunnel"
             exit 1
           fi
           # Give the video a moment to start, so the first thing shown moves.
@@ -474,13 +481,12 @@ jobs:
           SESSION_ENDS=$(( $(date +%s) + MINUTES * 60 ))
           echo "$SESSION_ENDS" > "$RUNNER_TEMP/session.ends"
           echo "SESSION_ENDS=$SESSION_ENDS" >> "$GITHUB_ENV"
-          URL=$(cat "$RUNNER_TEMP/tunnel.url")
-
           mkdir -p session
-          jq -n --arg url "$URL" --arg device "$SIM_NAME" --arg runtime "$SIM_RUNTIME" \
+          jq -e --arg device "$SIM_NAME" --arg runtime "$SIM_RUNTIME" \
             --argjson ends "$SESSION_ENDS" \
             --slurpfile simulators "$RUNNER_TEMP/simulators.json" \
-            '{url: $url, device: $device, runtime: $runtime, ends: $ends, simulators: ($simulators[0] // [])}' > session/session.json
+            '. + {device: $device, runtime: $runtime, ends: $ends, simulators: ($simulators[0] // [])}' \
+            "$RUNNER_TEMP/route.json" > session/session.json
           echo "Session open for up to $MINUTES minutes"
 
       - name: Share session address
