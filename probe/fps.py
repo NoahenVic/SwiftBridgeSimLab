@@ -1,5 +1,5 @@
 """Measure SimLab locally on the runner. Only numbers leave the machine."""
-import ctypes as ct
+import io
 import json
 import math
 import os
@@ -18,19 +18,6 @@ clock = time.monotonic
 ROI = "scale=256:512:flags=fast_bilinear,crop=200:128:28:352,format=gray"
 SIZE = 200 * 128
 WARM = 3
-
-
-def cpu():
-    # USER, SYSTEM, IDLE, NICE ticks, across CPUs.
-    try:
-        lib = ct.CDLL(None)
-        ticks = (ct.c_uint32 * 4)()
-        n = ct.c_uint32(4)
-        if not lib.host_statistics(lib.mach_host_self(), 3, ticks, ct.byref(n)):
-            return list(ticks)
-    except (AttributeError, OSError):
-        pass
-    return None
 
 
 def usage():
@@ -64,35 +51,7 @@ def report(name, events, start, duration):
             name + "_max_ms": round(gaps[-1], 1)}
 
 
-def pixels(frames, raw, start, duration):
-    if not raw:
-        run = sp.run(["ffmpeg", "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0",
-                      "-filter_threads", "1", "-vf", ROI, "-fps_mode", "passthrough",
-                      "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"],
-                     input=b"".join(data for _, data in frames), stdout=sp.PIPE, timeout=60)
-        data = run.stdout
-        if run.returncode or len(data) != SIZE * len(frames):
-            return {"decode_count": len(data) // SIZE, "expected": len(frames)}
-    last = None
-    valid, moved, xs = [], [], []
-    for i, (t, chunk) in enumerate(frames):
-        x = marker(chunk if raw else data[i*SIZE:(i+1)*SIZE])
-        if x is None:
-            continue
-        if start <= t < start + duration:
-            xs.append(x)
-            valid.append(t)
-        if last is not None and abs(x - last) >= .5:
-            moved.append(t)
-        if last is None or abs(x - last) >= .5:
-            last = x
-    return {"valid": len(valid), "span": round(max(xs) - min(xs), 1) if xs else 0,
-            **report("motion", moved, start, duration)}
-
-
 def command(kind, win):
-    if kind == "window":
-        return [agent.HELPER, "stream", str(win.id), "60", "1400"]
     crop = f"crop={win.width}:{win.height}:{win.left}:{win.top}"
     src = ["-f", "avfoundation", "-framerate", "60", "-capture_cursor", "0",
            "-pixel_format", "nv12", "-i", "Capture screen 0:none", "-vf", crop]
@@ -108,107 +67,206 @@ def command(kind, win):
     return cmd
 
 
-def measure(label, kind, seconds, watch=True):
-    win = agent.Window()
+BLOCK = 8
+PRESS = (.7, 1.9, 3.1, 4.3, 5.5, 6.7)
+
+
+def tap_series(win, start, order, stop, log):
+    for index, active in enumerate(order):
+        if not active:
+            continue
+        for offset in PRESS:
+            due = start + BLOCK * index + offset
+            if stop.wait(max(0, due - clock())):
+                return
+            began = clock()
+            if began - due > .35:
+                continue  # never replay missed presses in a burst
+            win.tap(.5, .52)
+            log.append((began, clock()))
+
+
+def read_stats(pipe, before, after):
+    # The clock is read in the agent when the FFmpeg diagnostic arrives.
+    # Presentation times are separate and do not measure encoding time.
+    for row in pipe:
+        now = clock()
+        fields = row.split()
+        try:
+            if len(fields) == 3 and fields[0] == b"IN":
+                before.append((now, int(fields[1]), float(fields[2])))
+            if len(fields) == 4 and fields[0] == b"OUT":
+                after.append((now, int(fields[1]), float(fields[2]), int(fields[3])))
+        except (ValueError, OverflowError):
+            continue
+
+
+def pixels(frames, raw):
+    if raw:
+        chunks = [data for _, data in frames]
+    else:
+        data = sp.check_output(
+            ["ffmpeg", "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0",
+             "-filter_threads", "1", "-vf", ROI, "-fps_mode", "passthrough",
+             "-pix_fmt", "gray", "-threads", "1", "-f", "rawvideo", "pipe:1"],
+            input=b"".join(data for _, data in frames), timeout=30)
+        if len(data) != SIZE * len(frames):
+            raise RuntimeError("unmatched decoded frame count")
+        chunks = (data[i:i+SIZE] for i in range(0, len(data), SIZE))
+    moved, changed, valid = [], [], []
+    last = shade = None
+    for (t, _), frame in zip(frames, chunks):
+        x = marker(frame)
+        if x is None:
+            continue
+        valid.append(t)
+        if last is None or abs(x-last) >= .5:
+            if last is not None:
+                moved.append(t)
+            last = x
+        if shade is not None and abs(frame[100] - shade) >= 14:
+            changed.append(t)
+        shade = frame[100]
+    return moved, changed, valid
+
+
+def numbers(values):
+    seq = sorted(values)
+    return [round(seq[math.ceil(q*len(seq))-1], 1) for q in (.5, .95, 1)] if seq else []
+
+
+def summary(start, order, before, after, frames, touches, raw):
+    moved, changed, valid = pixels(frames, raw)
+    entered = {i: (t, pts) for t, i, pts in before}
+    delays = [(t, (t - entered[i][0])*1000) for t, i, pts, _ in after
+              if i in entered and abs(entered[i][1]-pts) < .001]
+    blocks = []
+    for index, active in enumerate(order):
+        a = start + index*BLOCK
+        b = a + BLOCK
+
+        def within(t):
+            return a <= t < b
+
+        src = [(t, pts) for t, _, pts in before if within(t)]
+        pre_pts = [p for _, p in src]
+        src_gaps = [(v-u)*1000 for u,v in zip(pre_pts,pre_pts[1:])]
+        tap = [(t, done) for t, done in touches if within(t)]
+        reply = []
+        for began, done in tap:
+            hits = [t for t in changed if began <= t < began+1 and t<b]
+            if len(hits) == 1:
+                reply.append(round(1000*(hits[0]-began), 1))
+        blocks.append(dict(
+            press=active, sent=len(tap), flips=sum(within(t) for t in changed),
+            touch_ms=numbers([(v-u)*1000 for u,v in tap]), responses_ms=reply,
+            pre=len(src), post=sum(within(t) for t, *_ in after),
+            pts_gap_ms=numbers(src_gaps), encode_read_ms=numbers([v for t,v in delays if within(t)]),
+            bytes=sum(size for t, _, _, size in after if within(t)),
+            valid=sum(within(t) for t in valid),
+            **report("frames", [t for t,_ in frames], a, BLOCK),
+            **report("motion", moved, a, BLOCK)))
+    return blocks
+
+
+def measure(win, kind, order):
     rect = win.look()
-    frames, calls = [], []
+    raw = kind == "raw"
+    frames, before, after, touches = [], [], [], []
     agent.VIDEO = video = agent.Video()
     publish = video.publish
-    moved = threading.Event()
-    raw = kind == "raw"
-    before, child = cpu(), usage()
-    began = clock()
-    print("BEGIN", label, rect, flush=True)
-    with sp.Popen(command(kind, win), stdin=sp.DEVNULL, stdout=sp.PIPE,
-                  bufsize=-1 if raw or kind == "window" else 0) as encoder:
-        limit = threading.Timer(45, encoder.kill)
+    moved, stop = threading.Event(), threading.Event()
+    total = BLOCK * len(order)
+    start = None
+    control = None
+    status = ["-stats_enc_pre", "pipe:2", "-stats_enc_pre_fmt", "IN {n} {t}",
+              "-stats_enc_post", "pipe:2", "-stats_enc_post_fmt", "OUT {n} {t} {size}"]
+    args = command(kind, win)
+    args[-1:-1] = status
+    began, child = clock(), usage()
+    with sp.Popen(args, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+                  bufsize=-1 if raw else 0) as encoder:
+        stats = threading.Thread(target=read_stats, args=(
+            encoder.stderr if raw else io.BufferedReader(encoder.stderr), before, after), daemon=True)
+        stats.start()
+        threading.Thread(target=win.watch_window, args=(encoder, rect, moved), daemon=True).start()
+        limit = threading.Timer(35, encoder.kill)
         limit.start()
 
         def save(data):
-            nonlocal limit
+            nonlocal start, control, limit
             t = clock()
-            calls.append(t)
             if not raw:
                 n = video.number
                 publish(data)
                 if video.number == n:
                     return
-            if not frames:
+            if start is None:
+                start = t + WARM
                 limit.cancel()
-                limit = threading.Timer(WARM + seconds + .25, encoder.kill)
+                limit = threading.Timer(WARM + total + .3, encoder.kill)
                 limit.start()
+                control = threading.Thread(target=tap_series, args=(win, start, order, stop, touches), daemon=True)
+                control.start()
             frames.append((t, data))
 
         video.publish = save
-        if watch and kind != "window":
-            threading.Thread(target=win.watch_window, args=(encoder, rect, moved), daemon=True).start()
         try:
-            if kind == "window":
+            if raw:
                 while True:
-                    win.read_frame(encoder.stdout)
-            elif raw:
-                while True:
-                    frame = encoder.stdout.read(SIZE)
-                    if len(frame) != SIZE:
+                    data = encoder.stdout.read(SIZE)
+                    if len(data) != SIZE:
                         break
-                    save(frame)
+                    save(data)
             else:
                 agent.publish_stream(encoder.stdout)
-        except (RuntimeError, ValueError):
-            if kind != "window" or not frames:
-                raise
         finally:
             limit.cancel()
+            stop.set()
             encoder.kill()
-    end, after = clock(), cpu()
-    if not frames:
-        raise RuntimeError("no picture")
-    first = frames[0][0]
-    start = first + WARM
-    result = dict(test=label, size=rect[3:], first_ms=round((first-began)*1000),
-                  elapsed=round(end-first, 2), complete=end >= start + seconds,
-                  watch=watch and kind != "window", resized=moved.is_set(),
-                  child_pct=round(100*(usage()-child)/(end-began), 1))
-    if before and after:
-        delta = [y - x for x, y in zip(before, after)]
-        result["idle_pct"] = round(100*delta[2]/max(1, sum(delta)), 1)
-    result["pre_publish"] = sum(start <= t < start+seconds for t in calls)
-    result.update(report("frames", [t for t, _ in frames], start, seconds))
-    try:
-        result.update(pixels(frames, raw, start, seconds))
-    except Exception as e:
-        result["pixel_error"] = type(e).__name__
-    print("FPS_RESULT", json.dumps(result, separators=(",", ":")), flush=True)
-    return result
+            encoder.wait(timeout=5)
+            del video.publish
+            stats.join(timeout=3)
+            if control:
+                control.join(timeout=3)
+    end = clock()
+    if not start or moved.is_set() or end < start+total or control.is_alive() or stats.is_alive():
+        raise RuntimeError("capture interrupted")
+    if min(len(before), len(after)) < len(frames)*.95:
+        raise RuntimeError("missing encoder diagnostics")
+    paired = min(len(after), len(frames))
+    mismatches = sum(after[i][3] != len(frames[i][1]) for i in range(paired))
+    cost = round(100*(usage()-child)/(end-began), 1)
+    return dict(test=kind, wall=round(end-began, 2), size=rect[3:], child_pct=cost,
+                counts=[len(before),len(after),len(frames)], size_mismatches=mismatches,
+                blocks=summary(start, order, before, after, frames, touches, raw))
 
 
 def main():
-    print("HOST", os.getenv("SCREEN_HOST"), os.getenv("SIM_NAME"), os.getenv("SIM_RUNTIME"), os.cpu_count())
-    # Warm-up is excluded in each case. Reverse the order in the second pair.
-    cases = [("av-1", "av", 30, True), ("window-1", "window", 30, False),
-             ("raw", "raw", 20, False), ("av-no-watch", "av", 20, False),
-             ("single", "single", 20, True), ("window-2", "window", 30, False),
-             ("av-2", "av", 30, True), ("smaller-display", "av", 25, True)]
-    success = 0
-    for label, kind, seconds, watch in cases:
-        if time.time() - int(os.environ["START"]) > 1370 - seconds:
-            print("Stopping before job timeout")
-            break
-        time.sleep(2)
-        try:
-            if label == "smaller-display":
-                if sp.call([agent.HELPER, "display", "1280", "1024"]):
-                    print("Display mode unavailable")
-                    continue
-                time.sleep(4)
-                print("DISPLAY", sp.check_output([agent.HELPER, "window"], text=True).strip())
-            result = measure(label, kind, seconds, watch)
-            if result["complete"] and label in ("av-1", "av-2", "window-1", "window-2"):
-                success += 1
-        except Exception as e:
-            print("FPS_ERROR", label, type(e).__name__, str(e)[:140], flush=True)
-    if success < 2:
-        raise SystemExit("Insufficient complete trials")
+    if os.environ.get("SCREEN_ROUTE") != "window":
+        raise RuntimeError("Simulator window required")
+    print("HOST", os.getenv("SCREEN_HOST"), os.getenv("SIM_NAME"), os.cpu_count())
+    win = agent.Window()
+    win.start_input()
+    seen = set()
+    try:
+        # Reverse the sequence and the first condition to reduce warm-up bias.
+        for i, kind in enumerate(("av", "raw", "single", "single", "raw", "av")):
+            if time.time() - int(os.environ["START"]) > 780:
+                break
+            order = [0,1,1,0] if i in (0,2,4) else [1,0,0,1]
+            print("BEGIN", i, kind, flush=True)
+            result = measure(win, kind, order)
+            print("TOUCH_RESULT", json.dumps(result, separators=(",",":")), flush=True)
+            signed = [b for b in result["blocks"] if b["press"]]
+            if all(b["sent"] >= 4 and b["flips"] >= 3 for b in signed):
+                seen.add(kind)
+    finally:
+        if win.input:
+            win.input.kill()
+            win.input.wait(timeout=5)
+    if not {"av","raw"}.issubset(seen):
+        raise SystemExit("Insufficient confirmed input in the two capture paths")
 
 
 if __name__ == "__main__":

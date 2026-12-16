@@ -15,12 +15,8 @@ permissions:
 jobs:
   compare:
     if: github.repository == 'NoahenVic/SwiftBridgeSimLab' && github.event.repository.private == false
-    strategy:
-      fail-fast: false
-      matrix:
-        label: [xcode-27, macos-26]
-    runs-on: ${{ matrix.label }}
-    timeout-minutes: 25
+    runs-on: macos-26
+    timeout-minutes: 15
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -60,7 +56,7 @@ jobs:
 
       - name: Boot and launch SimLab
         run: |
-          python3 .github/swiftbridge/sim_runtime.py boot
+          python3 .github/swiftbridge/sim_runtime.py boot-live
           xcrun simctl install "$SIM_UDID" build/Build/Products/Debug-iphonesimulator/SimLab.app
           xcrun simctl launch "$SIM_UDID" com.example.SimLab
           "$SCREEN_HELPER" check
@@ -70,5 +66,5 @@ jobs:
           killall Dock >/dev/null 2>&1 || true
           python3 .github/swiftbridge/sim_runtime.py window "$SCREEN_HELPER"
 
-      - name: Compare capture paths without a tunnel or client
+      - name: Compare idle animation and fixed touches, without a tunnel
         run: python3 -Bu probe/fps.py
