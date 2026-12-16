@@ -17,7 +17,7 @@ import sim_agent as agent
 clock = time.monotonic
 ROI = "scale=256:512:flags=fast_bilinear,crop=200:128:28:352,format=gray"
 SIZE = 200 * 128
-WARM = 3
+WARM = 2
 
 
 def usage():
@@ -67,6 +67,35 @@ def command(kind, win):
     return cmd
 
 
+def trace_helper(path):
+    # Compile a temporary copy of the public helper with counters around
+    # activation. The input commands, activation and sleep times are unchanged.
+    code = Path(".github/swiftbridge/sim_screen.swift").read_text()
+    edits = [
+        ("func bringForward() {", r"""func bringForward() {
+    var flags = 0
+    let began = ProcessInfo.processInfo.systemUptime
+    defer {
+        let spent = ProcessInfo.processInfo.systemUptime - began
+        note("FOCUS \(flags) \(Int(spent * 1000))")
+    }"""),
+        ("        guard let window = deviceWindow() else { return }",
+         "        flags += 1\n        guard let window = deviceWindow() else { return }"),
+        ("    usleep(150_000)", "    flags += 2\n    usleep(150_000)"),
+    ]
+    for before, after in edits:
+        assert code.count(before) == 1
+        code = code.replace(before, after)
+    Path(path).write_text(code)
+
+
+def heartbeat(stop, beats):
+    # Independent of the pipe reader and the touch helper. Rough measure of
+    # how long this process sometimes fails to run even a timer callback.
+    while not stop.wait(.02):
+        beats.append(clock())
+
+
 BLOCK = 8
 PRESS = (.7, 1.9, 3.1, 4.3, 5.5, 6.7)
 
@@ -82,8 +111,12 @@ def tap_series(win, start, order, stop, log):
             began = clock()
             if began - due > .35:
                 continue  # never replay missed presses in a burst
-            win.tap(.5, .52)
-            log.append((began, clock()))
+            win.mouse("down", .5, .52)
+            pressed = clock()
+            time.sleep(.06)
+            release = clock()
+            win.mouse("up", .5, .52)
+            log.append((began, clock(), pressed, release))
 
 
 def read_stats(pipe, before, after):
@@ -135,7 +168,7 @@ def numbers(values):
     return [round(seq[math.ceil(q*len(seq))-1], 1) for q in (.5, .95, 1)] if seq else []
 
 
-def summary(start, order, before, after, frames, touches, raw):
+def summary(start, order, before, after, frames, touches, raw, beats):
     moved, changed, valid = pixels(frames, raw)
     entered = {i: (t, pts) for t, i, pts in before}
     delays = [(t, (t - entered[i][0])*1000) for t, i, pts, _ in after
@@ -151,7 +184,13 @@ def summary(start, order, before, after, frames, touches, raw):
         src = [(t, pts) for t, _, pts in before if within(t)]
         pre_pts = [p for _, p in src]
         src_gaps = [(v-u)*1000 for u,v in zip(pre_pts,pre_pts[1:])]
-        tap = [(t, done) for t, done in touches if within(t)]
+        tap = [(t, done) for t, done, _, _ in touches if within(t)]
+        def ms(t):
+            return round((t - a) * 1000, 1)
+        stages = [[ms(t), ms(pressed), ms(release), ms(done)]
+                  for t, done, pressed, release in touches if within(t)]
+        beat = [a] + [t for t in beats if within(t)] + [b]
+        gaps = [1000*(v-u) for u, v in zip(beat, beat[1:])]
         reply = []
         for began, done in tap:
             hits = [t for t in changed if began <= t < began+1 and t<b]
@@ -159,6 +198,8 @@ def summary(start, order, before, after, frames, touches, raw):
                 reply.append(round(1000*(hits[0]-began), 1))
         blocks.append(dict(
             press=active, sent=len(tap), flips=sum(within(t) for t in changed),
+            stages_ms=stages, changes_ms=[ms(t) for t in changed if within(t)],
+            heartbeat_ms=numbers(gaps), beats100=sum(v >= 100 for v in gaps),
             touch_ms=numbers([(v-u)*1000 for u,v in tap]), responses_ms=reply,
             pre=len(src), post=sum(within(t) for t, *_ in after),
             pts_gap_ms=numbers(src_gaps), encode_read_ms=numbers([v for t,v in delays if within(t)]),
@@ -183,6 +224,8 @@ def measure(win, kind, order):
               "-stats_enc_post", "pipe:2", "-stats_enc_post_fmt", "OUT {n} {t} {size}"]
     args = command(kind, win)
     args[-1:-1] = status
+    beats = []
+    threading.Thread(target=heartbeat, args=(stop, beats), daemon=True).start()
     began, child = clock(), usage()
     with sp.Popen(args, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
                   bufsize=-1 if raw else 0) as encoder:
@@ -238,8 +281,9 @@ def measure(win, kind, order):
     mismatches = sum(after[i][3] != len(frames[i][1]) for i in range(paired))
     cost = round(100*(usage()-child)/(end-began), 1)
     return dict(test=kind, wall=round(end-began, 2), size=rect[3:], child_pct=cost,
+                load1=round(os.getloadavg()[0], 1),
                 counts=[len(before),len(after),len(frames)], size_mismatches=mismatches,
-                blocks=summary(start, order, before, after, frames, touches, raw))
+                blocks=summary(start, order, before, after, frames, touches, raw, beats))
 
 
 def main():
@@ -250,11 +294,13 @@ def main():
     win.start_input()
     seen = set()
     try:
-        # Reverse the sequence and the first condition to reduce warm-up bias.
-        for i, kind in enumerate(("av", "raw", "single", "single", "raw", "av")):
+        # Each route gets both orderings twice, with the same block pattern
+        # on adjacent runs. Invert which route goes first in the second pair.
+        for i, kind in enumerate(("av", "single", "single", "av",
+                                  "single", "av", "av", "single")):
             if time.time() - int(os.environ["START"]) > 780:
                 break
-            order = [0,1,1,0] if i in (0,2,4) else [1,0,0,1]
+            order = [0,1,0] if i in (0,1,4,5) else [1,0,1]
             print("BEGIN", i, kind, flush=True)
             result = measure(win, kind, order)
             print("TOUCH_RESULT", json.dumps(result, separators=(",",":")), flush=True)
@@ -265,9 +311,12 @@ def main():
         if win.input:
             win.input.kill()
             win.input.wait(timeout=5)
-    if not {"av","raw"}.issubset(seen):
+    if not {"av","single"}.issubset(seen):
         raise SystemExit("Insufficient confirmed input in the two capture paths")
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--trace-helper":
+        trace_helper(sys.argv[2])
+    else:
+        main()

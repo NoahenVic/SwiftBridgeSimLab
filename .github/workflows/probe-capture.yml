@@ -47,7 +47,8 @@ jobs:
 
       - name: Build demo and helper
         run: |
-          swiftc -O -o "$SCREEN_HELPER" .github/swiftbridge/sim_screen.swift &
+          python3 -B probe/fps.py --trace-helper "$RUNNER_TEMP/trace.swift"
+          swiftc -O -o "$SCREEN_HELPER" "$RUNNER_TEMP/trace.swift" &
           pid=$!
           xcodebuild -project SimLab.xcodeproj -scheme SimLab -configuration Debug \
             -destination "id=$SIM_UDID" -destination-timeout 120 -derivedDataPath build \
@@ -66,5 +67,5 @@ jobs:
           killall Dock >/dev/null 2>&1 || true
           python3 .github/swiftbridge/sim_runtime.py window "$SCREEN_HELPER"
 
-      - name: Compare idle animation and fixed touches, without a tunnel
+      - name: Compare default and single-thread FFmpeg during fixed touches
         run: python3 -Bu probe/fps.py
