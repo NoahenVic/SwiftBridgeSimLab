@@ -40,8 +40,11 @@ import tempfile
 import threading
 import time
 import urllib.request
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+import sim_runtime
 
 PORT = 8787
 WDA = "http://127.0.0.1:8100"
@@ -50,7 +53,28 @@ MJPEG = "http://127.0.0.1:9100"
 TOKEN = os.environ.get("SESSION_TOKEN", "")
 # Creating this file tells the workflow to end the session.
 STOP_FILE = os.environ.get("STOP_FILE", "/tmp/swiftbridge-stop")
-SESSION_ENDS = float(os.environ.get("SESSION_ENDS", "0"))
+# When the session ends, in seconds since 1970. The workflow writes it into
+# this file at the moment it opens the session, which is after this agent
+# has started: the time it takes to get ready is not the session's time.
+SESSION_ENDS_FILE = os.environ.get("SESSION_ENDS_FILE", "")
+# Whether the session is to open only once the simulator answers quickly.
+# Whoever reads the screen's list asks for that: an agent. A person watching
+# the video never asks for the list, and is better off seeing it sooner.
+SETTLE = os.environ.get("SETTLE", "") == "true"
+# The device starts describing its screen when it is first asked to. On a
+# Mac with three cores, still busy with what a simulator does after it has
+# booted, that start took 16 to 148 seconds, and for up to a minute after it
+# a picture of the screen took 6 to 26 seconds or did not come; after that
+# a list came within 3 seconds and a picture within 2. So the device is
+# asked before the session opens, until a list and a picture both come this
+# quickly, this many times in a row, or until this long has passed.
+SETTLE_LIST = 4.0
+SETTLE_PICTURE = 3.0
+SETTLE_ROUNDS = 3
+SETTLE_LIMIT = 240
+# How long the device is left alone between two looks while it does not
+# answer quickly. Looking is work for a Mac that has none to spare then.
+SETTLE_PAUSE = 4
 
 # How the simulator is reached, and the helper that the "window" way uses.
 ROUTE = os.environ.get("SCREEN_ROUTE", "webdriver")
@@ -61,6 +85,37 @@ WORKSPACE = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
 BRANCH = os.environ.get("GITHUB_REF_NAME", "")
 SCHEME = os.environ.get("SCHEME", "")
 SIM_UDID = os.environ.get("SIM_UDID", "")
+# The app, and the two files that keep what it prints from every start of it.
+APP_BUNDLE = os.environ.get("APP_BUNDLE_ID", "")
+APP_FILES = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+APP_OUT, APP_ERR = os.path.join(APP_FILES, "app.out"), os.path.join(APP_FILES, "app.err")
+# Where macOS writes down why a program stopped.
+CRASH_REPORTS = os.path.expanduser("~/Library/Logs/DiagnosticReports")
+# The most of what the app printed that is handed out at once, in characters.
+APP_TAIL = 60000
+# What a line that says why the app gave up has in it: Swift's fatal errors
+# and failed checks, and an exception nobody caught.
+LAST_WORDS = re.compile(r"Fatal error|Precondition failed|Assertion failed|uncaught exception")
+# How a log message begins among the app's errors: the time and the process.
+LOG_START = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\S* \S+\[\d+:\d+\] ")
+# What Apple's testing framework logs from inside the app each time
+# WebDriverAgent asks it about its screen: several screens of it for every
+# list of elements, none of it the app's own.
+CHATTER = re.compile(
+    r"XCTPerformOnMainRunLoop|Received attributes request for element|Fetching AX attributes"
+    r"|Got attributes, transferring to dictionary|Replying with attribute values"
+    r"|for privileged AX value slot attributes"
+)
+# The further lines of such a message: the parts of a list it prints.
+CHATTER_GOES_ON = re.compile(r'^\s*([{}()]\s*;?|"?[\w.]+"? = .*[;{(]|"[^"]*",?)\s*$')
+# How much of the app's errors is read to find its own lines among that.
+CHATTER_TAIL = 600000
+# An app started from here writes what it prints as it prints it, as under
+# Xcode. Otherwise `print` waits in a buffer until that is full, and what
+# was printed before a crash is lost. Its log messages are written to its
+# errors too. simctl hands the app what is named SIMCTL_CHILD_ here.
+os.environ.setdefault("SIMCTL_CHILD_NSUnbufferedIO", "YES")
+os.environ.setdefault("SIMCTL_CHILD_OS_ACTIVITY_DT_MODE", "YES")
 
 # With nobody connected for this long, the session ends to save runner time.
 IDLE_SECONDS = 180
@@ -82,13 +137,64 @@ CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
 # every 20 seconds or so. Full size gave a steady 20-27, and the encoder
 # shrinks the pictures instead.
 VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
-# Video frames a viewer may fall behind before it is cut off to reconnect.
-VIEWER_BACKLOG = 240
+# The encoders send a key frame at least once per second. Bound the cache
+# even if an encoder stops doing so.
+MAX_GROUP = WINDOW_RATE * 2
 # The shortest a press may last. A press and release in the same instant,
 # as a script or a very quick click makes, goes unnoticed by iOS.
 SHORTEST_PRESS = 0.05
 # With the encoder silent for this long, what it has sent is a whole frame.
 QUIET = 0.02
+
+# The most elements of the screen that one answer lists, and the longest a
+# name or a value in it may be.
+MAX_ELEMENTS = 250
+MAX_NAME = 200
+# The longest an answer about the screen's elements waits for a device that
+# has not described its screen yet. The CLI gives up on a call after 25
+# seconds, and one reading can take 7.
+ELEMENTS_WAIT = 14
+# How long after it was first asked a device is waited for to start describing
+# its screen. Measured: 9 seconds to a couple of minutes. After this long an
+# answer is given all the same. It says for how long the device has described
+# nothing, since that may be a screen without names or a device that has not
+# started.
+ELEMENTS_START = 90
+# The Simulator's own view of the device runs a little behind the device.
+# Asked right after a touch, it still describes the screen from before.
+ELEMENTS_SETTLE = 2.0
+# A tab bar takes touches a little beyond its tabs: by this part of a tab's
+# height. In a session the bar began 4 points above tabs that were 54 high.
+TAB_BAR_MARGIN = 0.15
+# How much of an element has to show above a tab bar for a touch there to be
+# safe, as a part of a tab's height.
+TAB_BAR_SHOWING = 0.4
+# Kinds of element that are worth listing even without a name, because they
+# can be touched.
+TOUCHED = {
+    "button", "link", "text field", "secure text field", "search field", "text area",
+    "switch", "toggle", "check box", "slider", "stepper", "picker", "picker wheel",
+    "pop up button", "menu button", "segmented control", "radio button", "tab", "cell",
+}
+# Kinds that only hold other elements. Their names say little, and a tap in
+# their middle lands on whatever happens to be there.
+HOLDERS = {
+    "application", "window", "group", "scroll area", "scroll view", "table",
+    "collection view", "list", "outline", "layout area", "split group", "tab group",
+    "tab bar", "navigation bar", "toolbar", "unknown",
+}
+# What macOS calls an element more exactly than by its role.
+SUBROLES = {"AXSecureTextField", "AXSearchField", "AXSwitch", "AXToggle", "AXTabButton"}
+# Kinds that are one thing to touch, whatever they are drawn with: the picture
+# and the words inside a button are the button.
+WHOLE = {"button", "link", "tab"}
+SWITCHES = {"switch", "toggle"}
+# What macOS calls the part of the Simulator's window that is the device's
+# screen. Everything the app shows lies inside it.
+DEVICE_SCREEN = "iOSContentGroup"
+# Kinds that go by a plainer name. The last two are what an element is
+# called that the app describes itself, such as a drawing with a label.
+KINDS = {"static text": "text", "generic element": "element", "other": "element", "tab button": "tab"}
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # The start of a unit inside an H.264 stream, with the byte that says its kind.
@@ -97,7 +203,7 @@ UNIT_START = re.compile(b"\x00\x00\x01(.)", re.S)
 FRAME_START = b"\x00\x00\x01\x09"
 
 # macOS key codes for the keys that are not text.
-KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H = 36, 48, 51, 4
+KEY_RETURN, KEY_TAB, KEY_DELETE, KEY_H, KEY_A = 36, 48, 51, 4, 0
 KEYS_BY_CHARACTER = {"\n": KEY_RETURN, "\r": KEY_RETURN, "\t": KEY_TAB, "\b": KEY_DELETE}
 MODIFIERS = {"cmd", "shift", "alt", "ctrl"}
 
@@ -185,89 +291,69 @@ class Rate:
         return round(len(recent) / self.WINDOW, 1)
 
 
-class Viewer:
-    """One connection that is watching the video."""
-
-    def __init__(self):
-        self.waiting = queue.Queue(maxsize=VIEWER_BACKLOG)
-        self.dropped = False
-
-
 class Video:
-    """The H.264 stream, and who is watching it.
+    """Keep only the current independently decodable group of H.264 frames.
 
-    H.264 frames build on the frames before them, back to the last key frame.
-    So the frames since that key frame are kept, and a viewer that joins is
-    first sent those, which lets it start decoding straight away.
+    Each viewer has a cursor. When a socket falls behind, the next key
+    frame replaces its backlog. Never skip just part of a chain of deltas.
     """
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
         self.group = []
         self.codec = None
-        self.viewers = set()
-        self.began = time.time()
-        # Whether a first key frame has been seen since the stream began.
-        self.live = False
+        self.number = 0
+        self.generation = 0
+        self.began = time.monotonic()
 
     def restart(self):
-        """Forgets the stream so far, for when a new one begins with another
-        size. Whoever is watching is cut off and connects again."""
-        with self.lock:
-            self.group = []
+        """A new encoder needs a new decoder, even for the same codec.
+        Keep the WebSocket open while the first key frame is on its way."""
+        with self.changed:
+            self.group.clear()
             self.codec = None
-            self.live = False
-            for viewer in self.viewers:
-                viewer.dropped = True
-            self.viewers = set()
+            self.generation += 1
+            self.changed.notify_all()
 
     def publish(self, frame):
         """Takes one encoded frame and passes it to every viewer."""
         key = False
+        codec = None
         for unit in UNIT_START.finditer(frame):
             kind = unit.group(1)[0] & 0x1F
             if kind == 7:
                 # The stream's settings: profile, constraints and level. The
                 # browser's decoder is configured with exactly these.
                 at = unit.end()
-                self.codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
+                if at + 3 <= len(frame):
+                    codec = "avc1.%02x%02x%02x" % tuple(frame[at:at + 3])
             elif kind == 5:
                 key = True
 
         ENCODED.tick()
-        microseconds = int((time.time() - self.began) * 1_000_000)
+        microseconds = int((time.monotonic() - self.began) * 1_000_000)
         message = bytes([1 if key else 0]) + struct.pack(">Q", microseconds) + frame
-        with self.lock:
+        with self.changed:
             if key:
-                if not self.live:
-                    self.live = True
+                if not codec:
+                    return
+                if not self.codec:
                     log("video is live")
-                self.group = []
-            elif not self.group:
-                return  # Nothing can be decoded before the first key frame.
+                self.codec = codec
+                self.group.clear()
+            elif not self.group or len(self.group) >= MAX_GROUP:
+                return
             self.group.append(message)
-            for viewer in list(self.viewers):
-                try:
-                    viewer.waiting.put_nowait(message)
-                except queue.Full:
-                    viewer.dropped = True
-                    self.viewers.discard(viewer)
+            self.number += 1
+            self.changed.notify_all()
 
-    def join(self):
-        viewer = Viewer()
-        with self.lock:
-            for message in self.group:
-                viewer.waiting.put_nowait(message)
-            self.viewers.add(viewer)
-        return viewer
-
-    def leave(self, viewer):
-        with self.lock:
-            self.viewers.discard(viewer)
-
-    def watched(self):
-        with self.lock:
-            return bool(self.viewers)
+    def after(self, number, wait):
+        with self.changed:
+            if not self.changed.wait_for(lambda: self.group and self.number > number, wait):
+                return None
+            first = self.number - len(self.group) + 1
+            next_number = max(first, number + 1)
+            return next_number, (self.generation, self.codec), self.group[next_number - first]
 
 
 def split_frames(stream):
@@ -364,6 +450,404 @@ def coordinate(value):
     return number
 
 
+def kind_of(name):
+    """An element's kind in plain words. "AXStaticText", as macOS calls it,
+    and "XCUIElementTypeStaticText", as WebDriverAgent does, both become
+    "text"."""
+    for prefix in ("XCUIElementType", "AX"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower()
+    return KINDS.get(words, words)
+
+
+def flagged(value):
+    """Whether a yes-or-no fact about an element is a yes. WebDriverAgent
+    writes them as "1" and "0"."""
+    return value in (True, 1, "1", "true")
+
+
+def listing(kind, name, value, box, bounds, touch=None, disabled=False, selected=False, focused=False):
+    """One element as it is listed, or nothing when it is not worth listing:
+    off the screen, or with neither a name nor a way to be touched.
+
+    `box` is (left, top, width, height) and `bounds` the screen's (left, top,
+    right, bottom), both in the unit that touches are sent in. What is listed
+    is the part of the element that is on the screen. `touch` is where the
+    element says a touch should land, which is passed on when it lies in
+    that part.
+    """
+    name = " ".join(str(name or "").split())[:MAX_NAME]
+    value = " ".join(str(value or "").split())[:MAX_NAME]
+    if kind in HOLDERS or not (name or value or kind in TOUCHED):
+        return None
+    if not name and kind == "text":
+        name, value = value, ""
+    if value == name:
+        value = ""
+    left, top = max(box[0], bounds[0]), max(box[1], bounds[1])
+    right, bottom = min(box[0] + box[2], bounds[2]), min(box[1] + box[3], bounds[3])
+    # What is left of it on the screen must be large enough to touch.
+    if right - left < (bounds[2] - bounds[0]) / 200 or bottom - top < (bounds[3] - bounds[1]) / 400:
+        return None
+    entry = {
+        "kind": kind, "label": name, "value": value,
+        "x": round(left, 4), "y": round(top, 4),
+        "width": round(right - left, 4), "height": round(bottom - top, 4),
+    }
+    if touch and left <= touch[0] <= right and top <= touch[1] <= bottom:
+        entry["touch_x"], entry["touch_y"] = round(touch[0], 4), round(touch[1], 4)
+    for flag, holds in (("disabled", disabled), ("selected", selected), ("focused", focused)):
+        if holds:
+            entry[flag] = True
+    return entry
+
+
+def under_the_tab_bar(listed, bounds, known=None):
+    """Looks after what lies behind a tab bar at the bottom of the screen. A
+    list scrolls on behind the bar, and a touch on the middle of a row there
+    lands on the bar: a tab is opened and the row is not.
+
+    An element of which enough shows above the bar is touched there. One of
+    which too little shows is marked as covered. `bounds` is the screen's
+    (left, top, right, bottom), in the unit the elements are listed in.
+
+    Returns where the bar begins and how tall its tabs are, or nothing when
+    the list has no bar. `known` is such an answer from an earlier list, to
+    go by when this one has no tabs: a list that was cut short for time
+    leaves out what comes last, and the tabs do."""
+    tabs = [entry for entry in listed if entry["kind"] == "tab"]
+    if len(tabs) >= 2:
+        top, bottom = min(tab["y"] for tab in tabs), max(tab["y"] + tab["height"] for tab in tabs)
+        if (top + bottom) / 2 < (bounds[1] + bounds[3]) / 2:
+            return None  # a bar at the top covers nothing that scrolls behind it
+        tall = bottom - top
+        edge = top - tall * TAB_BAR_MARGIN
+    elif known and not tabs:
+        edge, tall = known
+    else:
+        return None
+    # The bar is as wide as the screen, whatever it draws of itself, and
+    # nothing below it can be touched either.
+    for entry in listed:
+        if entry["kind"] == "tab":
+            continue
+        x = entry.get("touch_x", entry["x"] + entry["width"] / 2)
+        y = entry.get("touch_y", entry["y"] + entry["height"] / 2)
+        if y < edge:
+            continue
+        showing = edge - entry["y"]
+        if showing >= tall * TAB_BAR_SHOWING:
+            entry["touch_x"], entry["touch_y"] = round(x, 4), round(entry["y"] + showing / 2, 4)
+        else:
+            entry["covered"] = True
+    return edge, tall
+
+
+def alive(pid):
+    """Whether a process of this number is there."""
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+class App:
+    """What the app prints, whether it still runs, and why it stopped."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.bundle = APP_BUNDLE
+        # The app's process, as the Mac numbers it: an app on the simulator
+        # is a process of the Mac.
+        self.pid = App.process(os.environ.get("APP_PID", ""))
+        # Whether that process was started from here, with what it prints
+        # going to the files. One started by a tap on its icon is not.
+        self.watched = self.pid is not None
+        # Crash reports older than this are about an earlier start.
+        self.since = 0.0
+        self.listed = None      # whether the device listed the app as running
+        self.listed_at = 0.0
+        self.listing = False
+        self.was = None
+
+    @staticmethod
+    def process(text):
+        """The process in what `simctl launch` prints: "com.example.app: 12345"."""
+        found = re.search(r"(\d+)\s*$", text or "")
+        return int(found.group(1)) if found else None
+
+    def launching(self, bundle):
+        """The command that starts the app, a running copy of it ended
+        first. What an earlier start printed is thrown away: the files are
+        added to, not begun again, by each start."""
+        for path in (APP_OUT, APP_ERR):
+            try:
+                open(path, "w").close()
+            except OSError:
+                pass
+        return [
+            "xcrun", "simctl", "launch", "--terminate-running-process",
+            f"--stdout={APP_OUT}", f"--stderr={APP_ERR}", SIM_UDID, bundle,
+        ]
+
+    def launched(self, bundle, printed):
+        """Takes note of a start of the app, from what the command printed."""
+        with self.lock:
+            self.bundle, self.pid = bundle, App.process(printed)
+            self.watched = self.pid is not None
+            self.since, self.listed, self.listed_at = time.time(), None, 0.0
+        log(f"the app was started{'' if self.watched else ', as a process that could not be told'}")
+
+    def running(self, wait=False):
+        """Whether the app runs, or None when that cannot be told. Costs
+        nothing while the process that was started is there. Once it is not,
+        the device is asked whether the app runs as another process, as it
+        does after a tap on its icon: every few seconds at most, and without
+        waiting for the answer unless `wait` is set."""
+        with self.lock:
+            pid = self.pid
+        if pid and alive(pid):
+            return self.tell(True)
+        with self.lock:
+            due = not self.listing and time.time() - self.listed_at >= 5
+            if due:
+                self.listing = True
+        if due and wait:
+            self.ask_the_device()
+        elif due:
+            threading.Thread(target=self.ask_the_device, daemon=True).start()
+        with self.lock:
+            now, listed = self.pid, self.listed
+        if now and now != pid and alive(now):
+            return self.tell(True)
+        # The process that was started is gone, whatever the device says later.
+        return self.tell(False if pid or listed is False else None)
+
+    def tell(self, runs):
+        with self.lock:
+            changed, self.was = runs is not None and self.was is not None and runs != self.was, runs
+        if changed:
+            log("the app runs again" if runs else "the app is no longer running")
+        return runs
+
+    def ask_the_device(self):
+        """Asks the device for its running jobs and looks the app up in them."""
+        listed, pid = None, None
+        try:
+            done = subprocess.run(
+                ["xcrun", "simctl", "spawn", SIM_UDID, "launchctl", "list"],
+                capture_output=True, text=True, errors="replace", timeout=15,
+            )
+            if done.returncode == 0:
+                pid = App.listed_as(done.stdout, self.bundle)
+                listed = pid is not None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        with self.lock:
+            self.listed, self.listed_at, self.listing = listed, time.time(), False
+            if pid and pid != self.pid:
+                self.pid, self.watched = pid, False
+
+    @staticmethod
+    def listed_as(jobs, bundle):
+        """The app's process in the device's list of jobs, or nothing when
+        it has none. A line of the list reads
+        "1234  0  UIKitApplication:com.example.App[1a2b][rb-legacy]", with
+        a dash for the number when the app has ended."""
+        for line in jobs.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[-1].startswith(f"UIKitApplication:{bundle}["):
+                return int(parts[0]) if parts[0].isdigit() else None
+        return None
+
+    @staticmethod
+    def own(errors, cut=False):
+        """The app's errors without what the testing framework wrote among
+        them. `cut` says that the text starts in the middle of the file,
+        where the end of such a message may be the first thing in it."""
+        kept, dropping = [], cut
+        for line in errors.splitlines(keepends=True):
+            if LOG_START.match(line):
+                dropping = bool(CHATTER.search(line))
+            elif dropping and not CHATTER_GOES_ON.match(line):
+                dropping = False
+            if not dropping:
+                kept.append(line)
+        return "".join(kept)
+
+    @staticmethod
+    def tail(path, most=APP_TAIL):
+        """The end of what was written to one of the app's files."""
+        # The device has a folder of its own on the Mac, and a path given
+        # for a file may be taken to lie in there.
+        inside = os.path.join(
+            os.path.expanduser("~/Library/Developer/CoreSimulator/Devices"), SIM_UDID, "data",
+            path.lstrip("/"),
+        )
+        for place in (path, inside):
+            try:
+                with open(place, "rb") as file:
+                    file.seek(0, os.SEEK_END)
+                    size = file.tell()
+                    file.seek(max(0, size - most * 4))
+                    return file.read().decode("utf-8", "replace")[-most:]
+            except OSError:
+                continue
+        return ""
+
+    def crash(self, folder=CRASH_REPORTS):
+        """macOS's newest report of the app stopping since it was last
+        started from here, in short, or nothing when there is none."""
+        with self.lock:
+            bundle, since = self.bundle, self.since
+        found = []
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return None
+        for name in names:
+            if not name.endswith(".ips"):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                changed = os.path.getmtime(path)
+            except OSError:
+                continue
+            if changed >= since - 2:
+                found.append((changed, path))
+        for _, path in sorted(found, reverse=True)[:20]:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as file:
+                    header = json.loads(file.readline())
+                    report = json.loads(file.read())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(header, dict) or not isinstance(report, dict):
+                continue
+            if bundle and header.get("bundleID") != bundle:
+                continue
+            return App.in_short(header, report)
+        return None
+
+    @staticmethod
+    def last_words(errors):
+        """The line in which the app said why it gave up, from what it
+        wrote as errors. The simulator's crash report leaves it out."""
+        for line in reversed(errors.splitlines()):
+            if LAST_WORDS.search(line):
+                # As a log message it has the time and the process before it.
+                return re.sub(r"^\d{4}-\d\d-\d\d \S+ \S+\[\d+:\d+\] ", "", line.strip())[:400]
+        return None
+
+    @staticmethod
+    def in_short(header, report):
+        """What a crash report says that explains the crash: what kind it
+        was, what the program said as it stopped, and where it was."""
+        exception = report.get("exception") or {}
+        kind = " ".join(str(part) for part in (exception.get("type"), exception.get("signal")) if part)
+        said = []
+        for lines in (report.get("asi") or {}).values():
+            said.extend(str(line).strip() for line in lines if str(line).strip())
+        indicator = (report.get("termination") or {}).get("indicator")
+        if indicator and not said:
+            said.append(str(indicator))
+        images = report.get("usedImages") or []
+        threads = report.get("threads") or []
+        thread = next((thread for thread in threads if thread.get("triggered")), None) or {}
+        frames = []
+        for frame in (thread.get("frames") or [])[:14]:
+            at = frame.get("imageIndex")
+            image = images[at].get("name", "?") if isinstance(at, int) and 0 <= at < len(images) else "?"
+            where = str(frame.get("symbol") or hex(int(frame.get("imageOffset") or 0)))
+            if frame.get("sourceFile"):
+                where += f" ({frame['sourceFile']}:{frame.get('sourceLine', '?')})"
+            frames.append(f"{image}  {where}"[:300])
+        return {
+            "kind": kind[:200],
+            "said": [line[:400] for line in said[:8]],
+            "frames": App.readable(frames),
+            "at": str(header.get("timestamp") or "")[:40],
+        }
+
+    @staticmethod
+    def readable(frames):
+        """Swift's names for functions as a person would write them, where
+        the Mac's own tool can say: "closure #1 in NotesView.add()" and not
+        "$s7Skyline9NotesViewV3addyyFyycfU_"."""
+        if not frames:
+            return frames
+        try:
+            done = subprocess.run(
+                ["xcrun", "swift-demangle", "--simplified"], input="\n".join(frames),
+                capture_output=True, text=True, errors="replace", timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return frames
+        lines = done.stdout.splitlines()
+        if done.returncode != 0 or len(lines) != len(frames):
+            return frames
+        return [line[:300] for line in lines]
+
+    def report(self):
+        runs = self.running()
+        with self.lock:
+            watched = self.watched
+        if ROUTE == "webdriver":
+            errors = App.tail(APP_ERR, CHATTER_TAIL)
+            errors = App.own(errors, len(errors) >= CHATTER_TAIL)[-APP_TAIL:]
+        else:
+            errors = App.tail(APP_ERR)
+        crash = self.crash()
+        if crash:
+            words = App.last_words(errors)
+            if words and words not in crash["said"]:
+                crash["said"].insert(0, words)
+        return {
+            "running": runs,
+            "watched": watched,
+            "output": App.tail(APP_OUT),
+            "errors": errors,
+            "crash": crash,
+        }
+
+
+class NotYet(Exception):
+    """The device has not started describing its screen."""
+
+
+def device_part(everything):
+    """Picks the device's screen out of everything in the Simulator's window,
+    which also holds the window's own buttons and the device's side buttons.
+    Returns the screen and the elements on it.
+
+    `everything` lists the elements in the order they were met, each with how
+    deep it lies, so what is on the screen follows the screen itself for as
+    long as it lies deeper."""
+    for at, element in enumerate(everything):
+        if element["subrole"] == DEVICE_SCREEN and "x" in element:
+            inside = []
+            for inner in everything[at + 1:]:
+                if inner["depth"] <= element["depth"]:
+                    break
+                inside.append(inner)
+            return element, inside
+    raise RuntimeError("the Simulator's window shows no device")
+
+
+def window_profile(name, cores):
+    """Keep enough CPU for Device Hub to draw the large simulator displays.
+    Width and height used for input always stay in the Mac's coordinates."""
+    if name.startswith("iPad") or name == "iPhone Duo":
+        return (30, 896) if cores <= 3 else (45, 1152)
+    return WINDOW_RATE, None
+
+
 class Window:
     """The simulator as its own window on the Mac's screen.
 
@@ -382,9 +866,24 @@ class Window:
         self.top = 0
         self.width = 0
         self.height = 0
-        self.capture = {"rate": WINDOW_RATE}
+        rate, self.edge = window_profile(os.environ.get("SIM_NAME", ""), os.cpu_count() or 1)
+        self.capture = {"rate": rate}
         self.input = None
         self.pressed_at = 0.0
+        # One reading of the screen's elements at a time.
+        self.reading = threading.Lock()
+        # Whether the device has described its screen yet. It starts doing
+        # so only once somebody asks, and the first answers are empty.
+        self.described = False
+        # Whether it was asked for so long without describing anything that
+        # answers are given all the same.
+        self.silent = False
+        # When it was first asked to, and when the simulator was last touched.
+        self.asked_at = None
+        self.touched_at = 0.0
+        # Where the tab bar began in the last whole list of the screen, and
+        # how tall its tabs were, when it had one.
+        self.bar = None
 
     def find(self):
         """The window's number and the part of the display it covers, as
@@ -411,38 +910,98 @@ class Window:
         self.look()
 
     def run(self):
+        if self.edge:
+            # Loading the helper on a busy Mac can take longer than the
+            # rotation itself. Let it wait for input while video starts.
+            self.start_input()
         threading.Thread(target=self.record_forever, daemon=True).start()
         threading.Thread(target=self.take_pictures, daemon=True).start()
 
     # Seeing
 
     def record_forever(self):
+        if self.edge:
+            try:
+                self.stream()
+            except Exception as error:
+                log(f"window stream stopped: {error}. Trying ffmpeg.")
+                VIDEO.restart()
         wait_for_ffmpeg()
         while True:
             try:
-                self.record()
+                if self.record():
+                    continue  # The geometry changed. Start the new crop now.
             except Exception as error:
                 log(f"recording stopped: {error}")
             time.sleep(1)
+
+    def stream(self):
+        """Read complete H.264 frames directly from the window helper.
+
+        The first frame at a new size carries the new mouse coordinates.
+        There is no need to probe for frame boundaries or restart capture.
+        """
+        rate = self.capture["rate"]
+        log(f"starting window capture at up to {rate} fps and {self.edge} pixels")
+        with subprocess.Popen([HELPER, "stream", str(self.id), str(rate), str(self.edge)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as helper:
+            # ScreenCaptureKit may need several seconds just to open Device
+            # Hub after a cold boot. JPEGs remain available during startup.
+            timeout = threading.Timer(45, helper.kill)
+            timeout.start()
+            try:
+                while not self.read_frame(helper.stdout):
+                    pass  # A window move can arrive before any video.
+                timeout.cancel()
+                while True:
+                    self.read_frame(helper.stdout)
+            finally:
+                timeout.cancel()
+                helper.kill()
+
+    def read_frame(self, pipe):
+        header = pipe.readline(128)
+        if not header:
+            raise RuntimeError("the screen helper exited")
+        left, top, width, height, size = map(int, header.split())
+        if not header.endswith(b"\n") or min(width, height) < 64 or not 0 <= size <= 8 * 1024 * 1024:
+            raise ValueError("invalid window frame header")
+        data = pipe.read(size)
+        if len(data) != size:
+            raise ValueError("short window frame")
+        if (width, height) != (self.width, self.height):
+            VIDEO.restart()
+            log(f"window resized to {width}x{height}")
+        self.left, self.top, self.width, self.height = left, top, width, height
+        if data:
+            VIDEO.publish(data)
+        return bool(data)
 
     def record(self):
         """Records the window as video until the recording ends or the
         window moves or changes size, as it does when the device is rotated."""
         recording = self.look()
         _, left, top, width, height = recording
+        rate = self.capture["rate"]
+        crop = f"crop={width}:{height}:{left}:{top}"
+        if self.edge and max(width, height) > self.edge:
+            scale = self.edge / max(width, height)
+            crop += f",scale={int(width * scale) // 2 * 2}:{int(height * scale) // 2 * 2}:flags=fast_bilinear"
         source = [
-            "-f", "avfoundation", "-framerate", str(WINDOW_RATE), "-capture_cursor", "0",
+            "-probesize", "32", "-fpsprobesize", "0",
+            "-f", "avfoundation", "-framerate", str(rate), "-capture_cursor", "0",
             "-pixel_format", "nv12", "-i", "Capture screen 0:none",
             # Only the part of the screen where the window is.
-            "-vf", f"crop={width}:{height}:{left}:{top}",
+            "-vf", crop,
         ]
         encoder = subprocess.Popen(
-            encoder_command(source, WINDOW_RATE * 2),
+            encoder_command(source, rate),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         VIDEO.restart()
         log(f"recording the window: {width}x{height} at {left},{top}")
-        threading.Thread(target=self.watch_window, args=(encoder, recording), daemon=True).start()
+        resized = threading.Event()
+        threading.Thread(target=self.watch_window, args=(encoder, recording, resized), daemon=True).start()
         threading.Thread(target=self.pass_on_complaints, args=(encoder,), daemon=True).start()
         try:
             publish_stream(encoder.stdout)
@@ -452,6 +1011,8 @@ class Window:
             except OSError:
                 pass
             log(f"the recording ended with code {encoder.wait()}")
+            VIDEO.restart()
+        return resized.is_set()
 
     def pass_on_complaints(self, encoder):
         """Logs what ffmpeg says, leaving out what it repeats about the
@@ -463,15 +1024,16 @@ class Window:
                 seen.add(text)
                 log(f"ffmpeg: {text[:200]}")
 
-    def watch_window(self, encoder, recording):
+    def watch_window(self, encoder, recording, resized):
         while encoder.poll() is None:
             time.sleep(1)
             try:
                 now = self.find()
             except Exception:
                 continue
-            if now != recording:
+            if now != recording and encoder.poll() is None:
                 log("the window changed, recording it again")
+                resized.set()
                 try:
                     encoder.kill()
                 except OSError:
@@ -487,28 +1049,200 @@ class Window:
                 if time.time() - FRAMES.wanted > 3 or not self.id:
                     time.sleep(0.2)
                     continue
-                area = f"{self.left},{self.top},{self.width},{self.height}"
                 try:
-                    subprocess.run(
-                        ["screencapture", "-x", "-R", area, "-t", "jpg", target],
-                        check=True, capture_output=True, timeout=15,
-                    )
-                    with open(target, "rb") as file:
-                        FRAMES.put(file.read())
+                    FRAMES.put(self.picture(target))
                 except Exception as error:
                     log(f"picture failed: {error}")
                     time.sleep(1)
 
+    def picture(self, target):
+        """One picture of the window, written to `target` and handed back."""
+        area = f"{self.left},{self.top},{self.width},{self.height}"
+        # Match the independent window stream even if another Mac window
+        # overlaps it or the device moves during the screenshot.
+        source = ["-o", "-l", str(self.id)] if self.edge else ["-R", area]
+        subprocess.run(
+            ["screencapture", "-x", *source, "-t", "jpg", target],
+            check=True, capture_output=True, timeout=15,
+        )
+        with open(target, "rb") as file:
+            return file.read()
+
+    def settle(self):
+        """Asks the device for its screen and takes pictures of it until both
+        come quickly, and writes to the log how that went. The workflow waits
+        for that line before it opens the session."""
+        began = time.time()
+        quick, rounds, listed, pictured = 0, 0, None, None
+        with tempfile.TemporaryDirectory() as folder:
+            target = os.path.join(folder, "settle.jpg")
+            while quick < SETTLE_ROUNDS and time.time() - began < SETTLE_LIMIT:
+                rounds += 1
+                # One look, without the looking again that an answer to
+                # somebody waits with.
+                listed = self.timed(lambda: self.elements(patience=0))
+                if not self.described:
+                    # Nothing to take a picture of yet either.
+                    quick = 0
+                    time.sleep(SETTLE_PAUSE)
+                    continue
+                pictured = self.timed(lambda: self.picture(target))
+                if listed is not None and listed <= SETTLE_LIST and pictured is not None and pictured <= SETTLE_PICTURE:
+                    quick += 1
+                else:
+                    quick = 0
+                    time.sleep(SETTLE_PAUSE)
+        waited = time.time() - began
+        took = f"the list took {self.seconds(listed)} and a picture {self.seconds(pictured)}"
+        if quick >= SETTLE_ROUNDS:
+            log(f"settled after {waited:.0f} s and {rounds} tries: {took}")
+        elif not self.described:
+            log(f"not settled after {waited:.0f} s and {rounds} tries: "
+                "the device has not described its screen; the session opens all the same")
+        else:
+            log(f"not settled after {waited:.0f} s and {rounds} tries: {took}; the session opens all the same")
+
+    @staticmethod
+    def timed(work):
+        """How long `work` took, or nothing when it did not come to an end:
+        the device has not described its screen yet, or the Mac was too busy."""
+        began = time.time()
+        try:
+            work()
+        except Exception:
+            return None
+        return time.time() - began
+
+    @staticmethod
+    def seconds(took):
+        return "too long" if took is None else f"{took:.1f} s"
+
+    # Reading
+
+    def read_window(self):
+        """Everything macOS accessibility says is in the Simulator's window,
+        in the order it is met, each with how deep it lies."""
+        with self.reading:
+            found = subprocess.run([HELPER, "elements"], capture_output=True, timeout=25)
+        if found.returncode != 0:
+            raise RuntimeError(found.stderr.decode("utf-8", "replace").strip() or "the helper failed")
+        return json.loads(found.stdout)
+
+    def elements(self, patience=None):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is as fractions of the picture.
+
+        The Simulator passes the device's accessibility on to the Mac, so the
+        helper reads it from the Simulator's window like any Mac app's.
+
+        An empty screen is looked at again for as many seconds as `patience`
+        says, or for as long as fits the device when it says nothing."""
+        # An empty screen is asked about again. Between two screens of the
+        # app that is over in a moment. Before the device has ever described
+        # its screen it was measured at 9 seconds, and can be more.
+        began = time.time()
+        if self.asked_at is None:
+            self.asked_at = began
+        settling = self.touched_at + ELEMENTS_SETTLE - began
+        if settling > 0:
+            time.sleep(settling)
+        # A device that may be starting is given longer than one that has
+        # described a screen before, or that has been silent for so long that
+        # another few seconds are unlikely to change it.
+        starting = not self.described and not self.silent
+        until = began + ((ELEMENTS_WAIT if starting else 5) if patience is None else patience)
+        while True:
+            seen = self.read_window()
+            screen, inside = device_part(seen["elements"])
+            if inside or time.time() >= until:
+                break
+            time.sleep(1.5)
+        # For how long the device has described nothing, when it never has.
+        silent_for = None
+        if not self.described:
+            waited = time.time() - self.asked_at
+            if inside:
+                self.described = True
+                log(f"the device describes its screen, {waited:.0f} s after it was first asked")
+            elif waited < ELEMENTS_START:
+                raise NotYet()
+            else:
+                if not self.silent:
+                    log(f"the device described nothing in {waited:.0f} s; from here on that is what is answered")
+                self.silent = True
+                silent_for = int(waited)
+
+        across, down = max(self.width - 1, 1), max(self.height - 1, 1)
+
+        def placed(element):
+            """An element's box as fractions of the picture."""
+            return (
+                (element["x"] - self.left) / across, (element["y"] - self.top) / down,
+                element["width"] / across, element["height"] / down,
+            )
+
+        def touched(element):
+            """Where a touch on it should land, as fractions of the picture."""
+            if "touch_x" not in element:
+                return None
+            return (element["touch_x"] - self.left) / across, (element["touch_y"] - self.top) / down
+
+        left, top, width, height = placed(screen)
+        listed = []
+        for element in inside:
+            if "x" not in element:
+                continue
+            kind = kind_of(element["subrole"] if element["subrole"] in SUBROLES else element["role"])
+            value, selected = element["value"], element.get("selected") is True
+            if kind == "tab":
+                # A tab says whether it is the open one as a 1 or a 0.
+                value, selected = "", selected or value == "1"
+            name = element["label"] or element["title"]
+            placeholder = element.get("placeholder") or ""
+            if placeholder:
+                # An empty field gives what it asks for as what it holds.
+                # It holds nothing then, and a field without a name of its
+                # own goes by what it asks for, filled or not.
+                if value == placeholder:
+                    value = ""
+                name = name or placeholder
+            entry = listing(
+                kind, name, value,
+                placed(element), (left, top, left + width, top + height),
+                touch=touched(element),
+                disabled=element.get("enabled") is False,
+                selected=selected,
+                focused=element.get("focused") is True,
+            )
+            if entry:
+                listed.append(entry)
+        # A list that was cut short may have lost its tabs, which come
+        # last. The bar of the last whole list is gone by then.
+        cut = bool(seen.get("cut"))
+        bar = under_the_tab_bar(listed, (left, top, left + width, top + height), self.bar if cut else None)
+        if not cut:
+            self.bar = bar
+        found = {"elements": listed[:MAX_ELEMENTS], "more": cut or len(listed) > MAX_ELEMENTS}
+        if silent_for is not None:
+            # Nothing is listed, and whether that is the screen or the device
+            # cannot be told from here.
+            found["silent"] = silent_for
+        return found
+
     # Touching
+
+    def start_input(self):
+        self.input = subprocess.Popen(
+            [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
 
     def send(self, line):
         """Hands one input command to the helper and waits for its answer."""
+        self.touched_at = time.time()
         with self.lock:
             if self.input is None or self.input.poll() is not None:
-                self.input = subprocess.Popen(
-                    [HELPER, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    text=True, bufsize=1,
-                )
+                self.start_input()
             self.input.stdin.write(line + "\n")
             self.input.stdin.flush()
             if self.input.stdout.readline().strip() != "ok":
@@ -554,6 +1288,13 @@ class Window:
             self.send(f"key {code}")
         if written:
             self.send("text " + base64.b64encode(written.encode()).decode())
+
+    def clear(self):
+        """Empties the field that has the keyboard: everything in it is
+        selected, as Cmd+A does on a keyboard, and deleted."""
+        self.send(f"chord {KEY_A} cmd")
+        time.sleep(0.15)
+        self.send(f"key {KEY_DELETE}")
 
     def home(self):
         self.send(f"key {KEY_H} cmd+shift")
@@ -683,19 +1424,103 @@ class WebDriver:
     def type(self, text):
         self.post("/wda/keys", {"value": list(text)})
 
+    def clear(self):
+        """Empties the field that has the keyboard."""
+        with self.lock:
+            field = wda("GET", f"/session/{self.session}/element/active")["value"]
+            name = field.get("ELEMENT") or field.get("element-6066-11e4-a52e-4f735466cecf")
+            if not name:
+                raise ValueError("no field has the keyboard")
+            wda("POST", f"/session/{self.session}/element/{name}/clear", {})
+
     def home(self):
         self.post("/wda/pressButton", {"name": "home"})
+
+    def elements(self):
+        """What is on the device's screen, by name: each element that has a
+        name or can be touched, with where it is in the device's points."""
+        with self.lock:
+            tree = wda("GET", f"/session/{self.session}/source?format=json", timeout=30)["value"]
+        listed = []
+        screen = (0, 0, self.width, self.height)
+
+        def walk(node, depth, bar=False, switch=None):
+            """`bar` says that the node is part of a tab bar, and `switch` is
+            the listed switch it is a part of."""
+            if not isinstance(node, dict) or depth > 80:
+                return
+            kind = kind_of(str(node.get("type") or ""))
+            box = node.get("rect") or {}
+            entry = None
+            if flagged(node.get("isVisible", True)) and all(
+                    isinstance(box.get(side), (int, float)) for side in ("x", "y", "width", "height")):
+                if switch is not None:
+                    # A switch in a row is listed as the row, by the row's
+                    # name. A touch in the row's middle changes nothing: it
+                    # has to land on the part that is the switch itself.
+                    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                    if kind in SWITCHES and 0 <= x <= self.width and 0 <= y <= self.height:
+                        switch["touch_x"], switch["touch_y"] = round(x, 4), round(y, 4)
+                elif not bar or kind == "button":
+                    name, value = node.get("label") or node.get("name"), node.get("value")
+                    selected = flagged(node.get("isSelected"))
+                    if bar:
+                        # A tab is a button here, and "1" when it is open.
+                        kind, selected, value = "tab", selected or flagged(value), ""
+                    # An empty field: as on the other route.
+                    placeholder = node.get("placeholderValue") or ""
+                    if placeholder:
+                        if value == placeholder:
+                            value = ""
+                        name = name or placeholder
+                    entry = listing(
+                        kind, name, value,
+                        (box["x"], box["y"], box["width"], box["height"]),
+                        screen,
+                        disabled=not flagged(node.get("isEnabled", True)),
+                        selected=selected,
+                        focused=flagged(node.get("isFocused")),
+                    )
+                    if entry:
+                        listed.append(entry)
+            if entry and kind in WHOLE:
+                return
+            if entry and kind in SWITCHES:
+                switch = entry
+            before = len(listed)
+            for child in node.get("children") or []:
+                walk(child, depth + 1, bar or kind == "tab bar", switch)
+            # Something the app describes, around a single thing of the same
+            # name, is that thing twice.
+            if entry and kind == "element" and any(
+                    (inner["label"], inner["value"]) == (entry["label"], entry["value"])
+                    for inner in listed[before:]):
+                listed.remove(entry)
+
+        walk(tree, 0)
+        # The same thing described twice over, as a scroll bar is.
+        listed = [entry for at, entry in enumerate(listed) if entry not in listed[:at]]
+        under_the_tab_bar(listed, screen)
+        return {"elements": listed[:MAX_ELEMENTS], "more": len(listed) > MAX_ELEMENTS}
 
     def live(self, message):
         raise ValueError("live input needs the window route")
 
+    def settle(self):
+        # Not measured on this route, so nothing is waited for.
+        log("settled: this route is not waited for")
+
 
 class BuildFailed(Exception):
-    """A step of a rebuild failed; `lines` say why, in a few lines."""
+    """A step of a rebuild failed; `lines` say why, in a few lines. `output`
+    is all that the failed command wrote. `mac` is set when the reason is
+    known to lie with the Mac and not with the code it was to build."""
 
-    def __init__(self, lines):
+    def __init__(self, lines, output="", mac=False):
         super().__init__(lines[0] if lines else "the build failed")
         self.lines = lines
+        self.output = output
+        self.mac = mac
 
 
 def why_it_failed(output):
@@ -708,6 +1533,31 @@ def why_it_failed(output):
     if not lines:
         lines = [line.strip()[:300] for line in output.splitlines() if line.strip()][-5:]
     return lines[:12] or ["no reason was given"]
+
+
+# How long xcodebuild is given to find the simulator it is to build for. It
+# asks the simulator's service for it, and left to itself gives up after a
+# minute with "Unable to find a device", also when the device is there and
+# running and the service was only slow to answer, as on a busy Mac.
+DEVICE_WAIT = 120
+# How long after that complaint the build is tried once more.
+DEVICE_PAUSE = 5
+# The complaint. Xcode 26 says "a device"; older ones said "a destination".
+NO_DEVICE = re.compile(
+    r"xcodebuild: error: Unable to find a (device|destination) matching the provided destination specifier"
+)
+
+
+def device_not_found(output):
+    """What xcodebuild wrote when it did not find the simulator it was to
+    build for: the line that says so and the one that says why. Nothing
+    when its complaint was another."""
+    lines = [line.strip() for line in output.splitlines()]
+    for at, line in enumerate(lines):
+        if NO_DEVICE.search(line):
+            why = [later for later in lines[at + 1:] if later.startswith("The requested device")]
+            return [said[:300] for said in [line.rstrip(":")] + why[:1]]
+    return []
 
 
 class Rebuild:
@@ -727,7 +1577,14 @@ class Rebuild:
         self.stage = ""
         self.seconds = 0.0
         self.errors = []
-        self.built = ""       # the commit the app on the simulator was built from
+        # Whether the last failure was the Mac's doing and not the code's.
+        self.mac = False
+        # The commit the app on the simulator was built from: at first the
+        # one the session was started with.
+        self.built = self.commit()
+        # What the last request came to: "built", "started" when the app
+        # had stopped and was only started again, or nothing.
+        self.did = ""
 
     def ask(self):
         """Asks for a rebuild and returns its number. A request that arrives
@@ -751,6 +1608,8 @@ class Rebuild:
                 "stage": self.stage,
                 "seconds": self.seconds,
                 "errors": list(self.errors),
+                "mac": self.mac,
+                "did": self.did,
             }
 
     def work(self):
@@ -760,21 +1619,28 @@ class Rebuild:
             began = time.time()
             try:
                 self.build()
-                state, errors = "ok", []
+                state, errors, mac = "ok", [], False
             except BuildFailed as failure:
-                state, errors = "failed", failure.lines
+                state, errors, mac = "failed", failure.lines, failure.mac
             except Exception as error:
-                state, errors = "failed", [str(error)[:300]]
+                state, errors, mac = "failed", [str(error)[:300]], False
             log(f"rebuild {covering}: {state} after {time.time() - began:.1f} s")
             with self.lock:
                 self.seconds = round(time.time() - began, 1)
                 self.finished = covering
                 self.errors = errors
+                self.mac = mac
                 if self.asked == covering:
                     self.state = state
                     self.stage = ""
                     return
                 # More changes arrived during this build: build once more.
+
+    def check_simulator(self):
+        try:
+            sim_runtime.check_device(SIM_UDID)
+        except sim_runtime.SimulatorError as error:
+            raise BuildFailed([str(error)], mac=True) from error
 
     def step(self, stage, command, timeout):
         with self.lock:
@@ -789,9 +1655,13 @@ class Rebuild:
                 errors="replace", timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            raise BuildFailed([f"{stage} took longer than {timeout} seconds"])
+            raise BuildFailed([f"{stage} took longer than {timeout} seconds"], mac=True)
         if done.returncode != 0:
-            raise BuildFailed(why_it_failed(done.stdout + "\n" + done.stderr))
+            if command[:2] == ["xcrun", "simctl"]:
+                self.check_simulator()
+            output = done.stdout + "\n" + done.stderr
+            raise BuildFailed(why_it_failed(output), output)
+        return done.stdout
 
     def build(self):
         if not (BRANCH and SCHEME and SIM_UDID):
@@ -806,36 +1676,73 @@ class Rebuild:
         # it is sent again. The code is then the same as what is running, and
         # building it once more would only restart the app under the user.
         commit = self.commit()
+        self.did = ""
         if commit and commit == self.built:
-            log("rebuild: this code is already running")
+            # Unless the app has stopped: then it is started again as it is.
+            if APP.bundle and APP.running() is False:
+                log("rebuild: this code is installed and the app has stopped; starting it again")
+                APP.launched(APP.bundle, self.step("Launching", APP.launching(APP.bundle), 60))
+                self.did = "started"
+            else:
+                log("rebuild: this code is already running")
             return
         if os.path.exists(os.path.join(WORKSPACE, "project.yml")):
             self.step("Generating the Xcode project", ["xcodegen", "generate", "--quiet"], 120)
         projects = sorted(glob.glob(os.path.join(WORKSPACE, "*.xcodeproj")))
         if not projects:
             raise BuildFailed(["no Xcode project was found in the repository root"])
-        self.step(
-            "Compiling",
-            [
-                "xcodebuild", "-project", projects[0], "-scheme", SCHEME,
-                "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
-                "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
-            ],
-            900,
-        )
+        try:
+            self.compile(projects[0])
+        except BuildFailed as failure:
+            # A runtime can unmount while Xcode is compiling. Query it on
+            # failure only. A second inventory can stall a healthy session.
+            if not failure.mac and ".swift:" not in failure.output:
+                self.check_simulator()
+            raise
         apps = sorted(glob.glob(os.path.join(
             WORKSPACE, "build", "Build", "Products", "Debug-iphonesimulator", "*.app")))
         if not apps:
             raise BuildFailed(["the build produced no .app bundle"])
         with open(os.path.join(apps[0], "Info.plist"), "rb") as file:
             bundle = plistlib.load(file)["CFBundleIdentifier"]
-        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 120)
-        self.step(
-            "Launching",
-            ["xcrun", "simctl", "launch", "--terminate-running-process", SIM_UDID, bundle],
-            60,
-        )
-        self.built = commit
+        self.step("Installing", ["xcrun", "simctl", "install", SIM_UDID, apps[0]], 150)
+        APP.launched(bundle, self.step("Launching", APP.launching(bundle), 90))
+        self.built, self.did = commit, "built"
+
+    def compile(self, project):
+        """Builds the app for the session's simulator.
+
+        On a busy Mac xcodebuild does not always find that simulator, though
+        the app is running on it: the simulator's service did not answer in
+        time. That says nothing about the code. It is given longer to find
+        it than it takes by itself, and tried once more when it still does
+        not; when that fails the same way, the rebuild is reported as the
+        Mac's failure and not as a change that does not build."""
+        command = [
+            "xcodebuild", "-project", project, "-scheme", SCHEME,
+            "-configuration", "Debug", "-destination", f"id={SIM_UDID}",
+            "-destination-timeout", str(DEVICE_WAIT),
+            "-derivedDataPath", "build", "-quiet", "CODE_SIGNING_ALLOWED=NO", "build",
+        ]
+        try:
+            return self.step("Compiling", command, 900)
+        except BuildFailed as failure:
+            if not device_not_found(failure.output):
+                raise
+            # What it lists as available tells a service that did not
+            # answer (nothing but placeholders) from a device that is gone.
+            log("rebuild: xcodebuild did not find the simulator and is tried once more. It wrote:")
+            for line in [line.strip() for line in failure.output.splitlines() if line.strip()][:12]:
+                log("  " + line[:200])
+        time.sleep(DEVICE_PAUSE)
+        try:
+            return self.step("Compiling, a second time", command, 900)
+        except BuildFailed as failure:
+            said = device_not_found(failure.output)
+            if not said:
+                raise
+            said.append("xcodebuild was run two times and did not find the simulator either time.")
+            raise BuildFailed(said, failure.output, mac=True)
 
     def commit(self):
         """The commit that is checked out, or nothing when git cannot say."""
@@ -858,6 +1765,7 @@ ENCODED = Rate()
 FRAMES = Frames()
 VIDEO = Video()
 DEVICE = Window() if ROUTE == "window" else WebDriver()
+APP = App()
 REBUILD = Rebuild()
 last_seen = time.time()
 
@@ -882,11 +1790,24 @@ def read_mjpeg():
             FRAMES.put(data, encode=True)
 
 
+def picture_size(png):
+    """The width and height written at the start of a PNG."""
+    if png[:8] != b"\x89PNG\r\n\x1a\n" or len(png) < 24:
+        raise ValueError("not a PNG")
+    return struct.unpack(">II", png[16:24])
+
+
 def snapshot():
-    """One picture of the screen: a small JPEG if macOS can convert it, or
-    else the full-size PNG that WebDriverAgent hands back."""
+    """One picture of the screen, for when the video stream has stopped: a
+    JPEG of the size the stream's pictures have, if macOS can convert it, or
+    else the full-size PNG that WebDriverAgent hands back.
+
+    The size matters. Positions are counted in the newest picture, and these
+    pictures used to be half the size of the stream's: a position read off
+    one was a different place in the next."""
     picture = base64.b64decode(wda("GET", "/screenshot")["value"])
     try:
+        longest = max(1, max(picture_size(picture)) * DEVICE.capture["scale"] // 100)
         with tempfile.TemporaryDirectory() as folder:
             source = os.path.join(folder, "screen.png")
             target = os.path.join(folder, "screen.jpg")
@@ -894,7 +1815,7 @@ def snapshot():
                 file.write(picture)
             subprocess.run(
                 ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "50",
-                 "-Z", "1311", source, "--out", target],
+                 "-Z", str(longest), source, "--out", target],
                 check=True,
                 capture_output=True,
                 timeout=10,
@@ -953,7 +1874,7 @@ def encode_pictures():
         # A fixed size, whatever comes in.
         "-vf", f"scale={width}:{height}:flags=fast_bilinear",
     ]
-    command = encoder_command(source, FRAME_RATE * 2, 2500)
+    command = encoder_command(source, FRAME_RATE, 2500)
     while True:
         encoder = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
@@ -964,7 +1885,22 @@ def encode_pictures():
         time.sleep(2)
 
 
+def session_ends():
+    """When the session ends, or 0 while the workflow has not opened it."""
+    try:
+        with open(SESSION_ENDS_FILE) as file:
+            return float(file.read().strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
 def watch_idle():
+    global last_seen
+    # Before the session is open nobody can come, so that time is not time
+    # in which nobody came.
+    while SESSION_ENDS_FILE and not session_ends():
+        time.sleep(1)
+    last_seen = max(last_seen, time.time())
     while True:
         time.sleep(5)
         if time.time() - last_seen > IDLE_SECONDS:
@@ -1060,14 +1996,21 @@ class Handler(BaseHTTPRequestHandler):
                     # GitHub hands out Macs with three cores and with five,
                     # and big animations are only smooth on the larger.
                     "cores": os.cpu_count() or 0,
-                    "seconds_left": max(0, int(SESSION_ENDS - time.time())),
+                    "seconds_left": max(0, int(session_ends() - time.time())),
                     "video": VIDEO.codec is not None,
                     "pictures_per_second": PICTURES.per_second(),
                     "video_frames_per_second": ENCODED.per_second(),
                     "capture": DEVICE.capture,
                     "build": REBUILD.report(),
+                    "app_running": APP.running(),
                 },
             )
+        elif url.path == "/logs":
+            try:
+                self.reply(200, APP.report())
+            except Exception as error:
+                log(f"logs failed: {error}")
+                self.reply(502, {"error": "what the app printed could not be read"})
         elif url.path == "/frame":
             try:
                 after = int(parse_qs(url.query).get("after", ["0"])[0])
@@ -1077,7 +2020,20 @@ class Handler(BaseHTTPRequestHandler):
             if frame is None:
                 return self.reply(204)
             number, kind, data = frame
-            self.reply(200, data, kind, {"X-Frame": str(number)})
+            extra = {"X-Frame": str(number)}
+            if APP.running() is False:
+                # The picture is of a device whose app has stopped.
+                extra["X-App"] = "stopped"
+            self.reply(200, data, kind, extra)
+        elif url.path == "/elements":
+            try:
+                found = DEVICE.elements()
+            except NotYet:
+                return self.reply(503, {"error": "the device is not describing its screen yet"})
+            except Exception as error:
+                log(f"elements failed: {error}")
+                return self.reply(502, {"error": "what is on the screen could not be read"})
+            self.reply(200, found)
         elif url.path == "/video":
             self.stream_video()
         elif url.path == "/input":
@@ -1103,9 +2059,9 @@ class Handler(BaseHTTPRequestHandler):
     def stream_video(self):
         """Upgrades to a WebSocket and pushes video frames down it.
 
-        The first message is text and names the codec. Every message after it
-        is one frame: a byte that is 1 for a key frame, eight bytes of time in
-        microseconds, then the H.264 data.
+        A text message names the codec at startup and after each resize.
+        Each binary message is one frame: a byte that is 1 for a key frame,
+        eight bytes of time in microseconds, then the H.264 data.
         """
         global last_seen
         if VIDEO.codec is None:
@@ -1113,26 +2069,26 @@ class Handler(BaseHTTPRequestHandler):
         if not self.upgrade():
             return
 
-        viewer = VIDEO.join()
+        number = 0
         named = None
         try:
-            while not viewer.dropped and not os.path.exists(STOP_FILE):
-                if VIDEO.codec != named and VIDEO.codec is not None:
-                    named = VIDEO.codec
-                    announcement = json.dumps({"codec": named}).encode()
-                    self.wfile.write(websocket_frame(1, announcement))
-                try:
-                    message = viewer.waiting.get(timeout=5)
-                except queue.Empty:
+            while not os.path.exists(STOP_FILE):
+                item = VIDEO.after(number, 2)
+                if item is None:
+                    if VIDEO.codec is None:
+                        break  # Let the viewer show JPEGs if capture failed.
                     self.wfile.write(websocket_frame(9, b""))
                     last_seen = time.time()
                     continue
+                number, settings, message = item
+                if settings != named:
+                    named = settings
+                    announcement = json.dumps({"codec": named[1]}).encode()
+                    self.wfile.write(websocket_frame(1, announcement))
                 self.wfile.write(websocket_frame(2, message))
                 last_seen = time.time()
         except OSError:
             pass  # The viewer went away.
-        finally:
-            VIDEO.leave(viewer)
 
     def take_input(self):
         """Upgrades to a WebSocket and acts on the touches and keys that come
@@ -1190,6 +2146,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < len(text) <= MAX_TEXT:
                 raise ValueError("text must be 1 to 200 characters")
             DEVICE.type(text)
+        elif path == "/clear":
+            DEVICE.clear()
         elif path == "/home":
             DEVICE.home()
         elif path == "/tune":
@@ -1232,6 +2190,8 @@ def main():
     log(f"simulator reached by {ROUTE}: {DEVICE.width}x{DEVICE.height}")
 
     DEVICE.run()
+    if SETTLE:
+        threading.Thread(target=DEVICE.settle, daemon=True).start()
     threading.Thread(target=watch_idle, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.
