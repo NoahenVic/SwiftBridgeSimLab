@@ -80,6 +80,28 @@ jobs:
           path: ${{ runner.temp }}/swiftbridge-tools
           key: swiftbridge-tools-1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner.outputs.image }}
 
+      - name: Use verified Intel tools without a Homebrew source build
+        if: inputs.runner == 'macos-26-intel' && runner.arch == 'X64'
+        timeout-minutes: 3
+        run: |
+          tools="$RUNNER_TEMP/verified-intel"
+          mkdir -p "$tools"
+          cd "$tools"
+          # Fixed versions for this Intel comparison. Check archives before extracting.
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 1 --max-time 40 https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip -o ffmpeg.zip
+          echo "9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a  ffmpeg.zip" | shasum -a 256 -c -
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 1 --max-time 40 https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-darwin-amd64.tgz -o cf.tgz
+          echo "647e4c9fdad530636928e855c40a8d612c54d3901e3082382589a459204d30b4  cf.tgz" | shasum -a 256 -c -
+          unzip -p ffmpeg.zip ffmpeg > ffmpeg
+          tar -xOf cf.tgz cloudflared > cloudflared
+          echo "1e3026f19f8b8d67c5fa0987aa3bac376d45c7b0e0485dc22515fc011546f8c2  ffmpeg" | shasum -a 256 -c -
+          echo "74334170b013434334d5575d868b82006fed7a69ce8de14639382a6c4608b43e  cloudflared" | shasum -a 256 -c -
+          chmod +x ffmpeg cloudflared
+          ./ffmpeg -hide_banner -devices 2>&1 | grep avfoundation
+          ./ffmpeg -hide_banner -encoders | grep ' libx264 '
+          ./cloudflared --version
+          echo "$tools" >> "$GITHUB_PATH"
+
       - name: Install the session's tools
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
