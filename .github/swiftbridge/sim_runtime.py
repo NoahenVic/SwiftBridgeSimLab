@@ -229,27 +229,36 @@ def window(helper, udid):
     # Device Hub only opens the device's compact window after boot completes.
     command(launch, 15)
     deadline = time.monotonic() + (45 if kind == "hub" else 90)
-    while time.monotonic() < deadline:
-        try:
-            bounds = command([helper, "window"], 5, env=env)
-        except SimulatorError:
-            time.sleep(1)
-            continue
-        if kind == "simulator":
-            # These shortcuts belong to the old Simulator. Device Hub fits
-            # its compact window to the available display itself.
-            command([helper, "serve"], 5, input="key 19 cmd\n", env=env)
+
+    def read_bounds():
+        # A busy Mac can also time out after a resize. Repeat only the
+        # read, sharing the original deadline across all measurements.
+        timeout = 5
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SimulatorError("no matching device window appeared before the timeout")
+            try:
+                return command([helper, "window"], min(timeout, remaining), include_spawn=True, env=env)
+            except CommandTimeout:
+                timeout = 15
+            except SimulatorError:
+                pass
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+    bounds = read_bounds()
+    if kind == "simulator":
+        # Device Hub fits its compact window to the available display itself.
+        command([helper, "serve"], 5, input="key 19 cmd\n", env=env)
+        time.sleep(2)
+        bounds = read_bounds()
+        _, x, y, w, h, across, down = map(int, bounds.split())
+        if x < 0 or y < 0 or x + w > across or y + h > down:
+            command([helper, "serve"], 5, input="key 21 cmd\n", env=env)
             time.sleep(2)
-            bounds = command([helper, "window"], 5, env=env)
-            _, x, y, w, h, across, down = map(int, bounds.split())
-            if x < 0 or y < 0 or x + w > across or y + h > down:
-                command([helper, "serve"], 5, input="key 21 cmd\n", env=env)
-                time.sleep(2)
-                bounds = command([helper, "window"], 5, env=env)
-        print(f"Using {'Device Hub' if kind == 'hub' else 'Simulator.app'} ({bounds})")
-        export(SCREEN_HOST=kind)
-        return
-    raise SimulatorError("no matching device window appeared before the timeout")
+            bounds = read_bounds()
+    print(f"Using {'Device Hub' if kind == 'hub' else 'Simulator.app'} ({bounds})")
+    export(SCREEN_HOST=kind)
 
 
 def scheme_product(apps, settings, previous=None):
