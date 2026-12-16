@@ -137,8 +137,9 @@ CAPTURE = {"rate": 30, "scale": 50, "quality": 45}
 # every 20 seconds or so. Full size gave a steady 20-27, and the encoder
 # shrinks the pictures instead.
 VIDEO_CAPTURE = {"rate": 30, "scale": 100, "quality": 45}
-# The encoders send a key frame at least once per second. Bound the cache
-# even if an encoder stops doing so.
+# Video frames a viewer may fall behind before it is cut off to reconnect.
+VIEWER_BACKLOG = 240
+# FFmpeg sends a key frame at least once every two seconds.
 MAX_GROUP = WINDOW_RATE * 2
 # The shortest a press may last. A press and release in the same instant,
 # as a script or a very quick click makes, goes unnoticed by iOS.
@@ -291,15 +292,24 @@ class Rate:
         return round(len(recent) / self.WINDOW, 1)
 
 
-class Video:
-    """Keep only the current independently decodable group of H.264 frames.
+class Viewer:
+    """One connection that is watching the video."""
 
-    Each viewer has a cursor. When a socket falls behind, the next key
-    frame replaces its backlog. Never skip just part of a chain of deltas.
+    def __init__(self):
+        self.waiting = queue.Queue(maxsize=VIEWER_BACKLOG)
+        self.dropped = False
+
+
+class Video:
+    """Keep the current keyframe group for viewers joining the stream.
+
+    FFmpeg viewers each have a bounded queue. Resizable iPad and Duo
+    streams use a cursor to switch encoders on the same connection.
     """
 
     def __init__(self):
         self.changed = threading.Condition()
+        self.viewers = set()
         self.group = []
         self.codec = None
         self.number = 0
@@ -307,12 +317,16 @@ class Video:
         self.began = time.monotonic()
 
     def restart(self):
-        """A new encoder needs a new decoder, even for the same codec.
-        Keep the WebSocket open while the first key frame is on its way."""
+        """Reconnect FFmpeg viewers when the recording restarts."""
         with self.changed:
             self.group.clear()
             self.codec = None
             self.generation += 1
+            for viewer in self.viewers:
+                viewer.dropped = True
+                if viewer.waiting.empty():
+                    viewer.waiting.put_nowait(None)
+            self.viewers.clear()
             self.changed.notify_all()
 
     def publish(self, frame):
@@ -346,6 +360,26 @@ class Video:
             self.group.append(message)
             self.number += 1
             self.changed.notify_all()
+
+            for viewer in list(self.viewers):
+                try:
+                    viewer.waiting.put_nowait(message)
+                except queue.Full:
+                    viewer.dropped = True
+                    self.viewers.discard(viewer)
+
+    def join(self):
+        viewer = Viewer()
+        with self.changed:
+            viewer.codec = self.codec
+            for message in self.group:
+                viewer.waiting.put_nowait(message)
+            self.viewers.add(viewer)
+        return viewer
+
+    def leave(self, viewer):
+        with self.changed:
+            self.viewers.discard(viewer)
 
     def after(self, number, wait):
         with self.changed:
@@ -988,14 +1022,15 @@ class Window:
             scale = self.edge / max(width, height)
             crop += f",scale={int(width * scale) // 2 * 2}:{int(height * scale) // 2 * 2}:flags=fast_bilinear"
         source = [
-            "-probesize", "32", "-fpsprobesize", "0",
             "-f", "avfoundation", "-framerate", str(rate), "-capture_cursor", "0",
             "-pixel_format", "nv12", "-i", "Capture screen 0:none",
             # Only the part of the screen where the window is.
             "-vf", crop,
         ]
+        if self.edge:
+            source[:0] = ["-probesize", "32", "-fpsprobesize", "0"]
         encoder = subprocess.Popen(
-            encoder_command(source, rate),
+            encoder_command(source, rate if self.edge else WINDOW_RATE * 2),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         VIDEO.restart()
@@ -1874,7 +1909,7 @@ def encode_pictures():
         # A fixed size, whatever comes in.
         "-vf", f"scale={width}:{height}:flags=fast_bilinear",
     ]
-    command = encoder_command(source, FRAME_RATE, 2500)
+    command = encoder_command(source, FRAME_RATE * 2, 2500)
     while True:
         encoder = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
@@ -2070,6 +2105,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         print(f"SB_VIDEO_OPEN {time.monotonic() - VIDEO.began:.4f} {VIDEO.number}", flush=True)
+        if not getattr(DEVICE, "edge", None):
+            return self.stream_ffmpeg()
+
         number = 0
         named = None
         try:
@@ -2090,6 +2128,30 @@ class Handler(BaseHTTPRequestHandler):
                 last_seen = time.time()
         except OSError:
             pass  # The viewer went away.
+
+    def stream_ffmpeg(self):
+        global last_seen
+        viewer = VIDEO.join()
+        try:
+            if not viewer.codec:
+                return
+            announcement = json.dumps({"codec": viewer.codec}).encode()
+            self.wfile.write(websocket_frame(1, announcement))
+            while not viewer.dropped and not os.path.exists(STOP_FILE):
+                try:
+                    message = viewer.waiting.get(timeout=5)
+                except queue.Empty:
+                    self.wfile.write(websocket_frame(9, b""))
+                    last_seen = time.time()
+                    continue
+                if viewer.dropped:
+                    break
+                self.wfile.write(websocket_frame(2, message))
+                last_seen = time.time()
+        except OSError:
+            pass  # The viewer went away.
+        finally:
+            VIDEO.leave(viewer)
 
     def take_input(self):
         """Upgrades to a WebSocket and acts on the touches and keys that come
