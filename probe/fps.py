@@ -60,10 +60,14 @@ def command(kind, win):
                 *src[:-1], crop + "," + ROI, "-an", "-fps_mode", "passthrough",
                 "-threads:v", "1", "-f", "rawvideo", "pipe:1"]
     cmd = agent.encoder_command(src, 120)
-    if kind == "single":
+    if kind in ("single", "nv12"):
         cmd[1:1] = ["-filter_threads", "1"]
         at = cmd.index("-preset")
         cmd[at:at] = ["-threads:v", "1"]
+    if kind == "nv12":
+        # Capture was already requested in this format. Avoid the conversion
+        # to planar chroma before giving the image to the same H.264 encoder.
+        cmd[cmd.index("-pix_fmt") + 1] = "nv12"
     return cmd
 
 
@@ -113,7 +117,9 @@ def tap_series(win, start, order, stop, log):
                 continue  # never replay missed presses in a burst
             win.mouse("down", .5, .52)
             pressed = clock()
-            time.sleep(.06)
+            # In live mode the release is sent 60 ms from pointer down,
+            # while the down command may still be running on the Mac.
+            time.sleep(max(0, .06 - (pressed - began)))
             release = clock()
             win.mouse("up", .5, .52)
             log.append((began, clock(), pressed, release))
@@ -286,23 +292,42 @@ def measure(win, kind, order):
                 blocks=summary(start, order, before, after, frames, touches, raw, beats))
 
 
+def memory():
+    # One snapshot between runs. Keep only the virtual memory counters.
+    try:
+        lines = sp.check_output(["/usr/bin/vm_stat"], timeout=4, text=True)
+        page = int(re.search(r"page size of (\d+) bytes", lines).group(1))
+        values = {k: int(v) for k,v in re.findall(r"^([^:\n]+):\s+(\d+)", lines, re.M)}
+        keys = ["Pages free", "Pages occupied by compressor", "Pageins",
+                "Pageouts", "Swapins", "Swapouts"]
+        return {key: round(values[key] * page / 1048576, 1)
+                for key in keys if key in values}
+    except (OSError, sp.SubprocessError, ValueError, AttributeError):
+        return {}
+
+
 def main():
     if os.environ.get("SCREEN_ROUTE") != "window":
         raise RuntimeError("Simulator window required")
     print("HOST", os.getenv("SCREEN_HOST"), os.getenv("SIM_NAME"), os.cpu_count())
+    helptext = sp.check_output(["ffmpeg", "-hide_banner", "-h", "encoder=libx264"], text=True)
+    if "nv12" not in helptext.split():
+        raise SystemExit("This libx264 build lacks nv12 input")
     win = agent.Window()
     win.start_input()
     seen = set()
     try:
         # Each route gets both orderings twice, with the same block pattern
         # on adjacent runs. Invert which route goes first in the second pair.
-        for i, kind in enumerate(("av", "single", "single", "av",
-                                  "single", "av", "av", "single")):
+        for i, kind in enumerate(("single", "nv12", "nv12", "single",
+                                  "nv12", "single", "single", "nv12")):
             if time.time() - int(os.environ["START"]) > 780:
                 break
             order = [0,1,0] if i in (0,1,4,5) else [1,0,1]
             print("BEGIN", i, kind, flush=True)
+            initial = memory()
             result = measure(win, kind, order)
+            result.update(memory_mib=[initial, memory()])
             print("TOUCH_RESULT", json.dumps(result, separators=(",",":")), flush=True)
             signed = [b for b in result["blocks"] if b["press"]]
             if all(b["sent"] >= 4 and b["flips"] >= 3 for b in signed):
@@ -311,7 +336,7 @@ def main():
         if win.input:
             win.input.kill()
             win.input.wait(timeout=5)
-    if not {"av","single"}.issubset(seen):
+    if not {"nv12","single"}.issubset(seen):
         raise SystemExit("Insufficient confirmed input in the two capture paths")
 
 
