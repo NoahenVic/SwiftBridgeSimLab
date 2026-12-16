@@ -47,10 +47,10 @@ def deadline_wait(args, timeout, cancelled, **kwargs):
                 if cancelled is None:
                     break
         process.kill()
-        process.communicate()
+        out, _ = process.communicate()
         if cancelled is not None and cancelled.is_set():
             raise CancelledError()
-        raise subprocess.TimeoutExpired(args, timeout)
+        raise subprocess.TimeoutExpired(args, timeout, output=out)
 
 
 def command(args, timeout, *, cancelled=None, include_spawn=False, report=False, **kwargs):
@@ -61,7 +61,13 @@ def command(args, timeout, *, cancelled=None, include_spawn=False, report=False,
         else:
             result = deadline_wait(args, timeout, cancelled, **kwargs)
     except subprocess.TimeoutExpired as exc:
-        raise CommandTimeout(f"{' '.join(args[:3])} timed out after {timeout} seconds") from exc
+        message = f"{' '.join(args[:3])} timed out after {timeout} seconds"
+        if args[:3] == ["xcrun", "simctl", "bootstatus"] and isinstance(exc.output, str):
+            # Only expose the last numeric status, never raw simulator output.
+            statuses = re.findall(r"\bStatus=\d{1,10}\b", exc.output)
+            if statuses:
+                message += f" (last {statuses[-1]})"
+        raise CommandTimeout(message) from exc
     except OSError as exc:
         raise SimulatorError(f"could not start {args[0]}: {exc}") from exc
     if report and result.stdout:
@@ -181,15 +187,20 @@ def verify_device(udid):
             return
 
 
-def boot(udid):
-    # Pick already verified the runtime. Avoid listing the entire inventory
-    # while the device is starting, when CoreSimulator can be very busy.
-    print("Waiting up to 180 seconds for the simulator to finish booting.", flush=True)
+def boot(udid, *, live=False):
+    # Cold boots on a small Mac can take over three minutes. Keep watching
+    # the same bootstatus process and leave 30 s of the live step for cleanup.
+    timeout = 270 if live else 180
+    print(f"Waiting up to {timeout} seconds for the simulator to finish booting.", flush=True)
     try:
-        command(["xcrun", "simctl", "bootstatus", udid, "-b"], 180)
+        args = ["xcrun", "simctl", "bootstatus", udid, "-b"]
+        command(args, timeout, include_spawn=live)
     except SimulatorError as error:
+        if live and isinstance(error, CommandTimeout):
+            # A full inventory cannot rescue a timeout and may itself hang.
+            raise
         try:
-            check_device(udid, booted=False)
+            check_device(udid, booted=False, timeout=5 if live else 45)
         except SimulatorError as reason:
             raise SimulatorError(f"{error}. {reason}") from error
         raise SimulatorError(f"{error}. Retry on a fresh runner.") from error
@@ -379,8 +390,8 @@ def main(action):
         if not path.as_posix().isprintable():
             raise SimulatorError("invalid app product path")
         print(path.as_posix())
-    elif action == "boot":
-        boot(os.environ["SIM_UDID"])
+    elif action in ("boot", "boot-live"):
+        boot(os.environ["SIM_UDID"], live=action == "boot-live")
     elif action == "check-device":
         verify_device(os.environ["SIM_UDID"])
     elif action == "status-bar":

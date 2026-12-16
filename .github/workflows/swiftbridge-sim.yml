@@ -244,7 +244,7 @@ jobs:
       - name: Boot simulator
         timeout-minutes: 5
         run: |
-          python3 .github/swiftbridge/sim_runtime.py boot
+          python3 .github/swiftbridge/sim_runtime.py boot-live
 
       - name: Install and launch
         timeout-minutes: 5
