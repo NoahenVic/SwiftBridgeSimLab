@@ -2252,26 +2252,29 @@ def main(serve=None):
         sys.exit(1)
     log(f"simulator reached by {ROUTE}: {DEVICE.width}x{DEVICE.height}")
 
-    DEVICE.run()
+    def start_session():
+        # Leave the Mac free for the connection check until a route is ready.
+        DEVICE.run()
 
-    def sample_frames():
-        while not os.path.exists(STOP_FILE):
-            with VIDEO.changed:
-                number, generation = VIDEO.number, VIDEO.generation
-            print(f"SB_FRAMES {time.monotonic() - VIDEO.began:.4f} {number} {generation} "
-                  f"{ENCODED.per_second()} {DEVICE.width} {DEVICE.height} {int(time.time())}", flush=True)
-            time.sleep(1)
+        def sample_frames():
+            while not os.path.exists(STOP_FILE):
+                with VIDEO.changed:
+                    number, generation = VIDEO.number, VIDEO.generation
+                print(f"SB_FRAMES {time.monotonic() - VIDEO.began:.4f} {number} {generation} "
+                      f"{ENCODED.per_second()} {DEVICE.width} {DEVICE.height} {int(time.time())}", flush=True)
+                time.sleep(1)
 
-    threading.Thread(target=sample_frames, daemon=True).start()
-    if SETTLE:
-        threading.Thread(target=DEVICE.settle, daemon=True).start()
-    threading.Thread(target=watch_idle, daemon=True).start()
+        threading.Thread(target=sample_frames, daemon=True).start()
+        if SETTLE:
+            threading.Thread(target=DEVICE.settle, daemon=True).start()
+        threading.Thread(target=watch_idle, daemon=True).start()
 
     # Listen on this machine only; the tunnel is the one way in.
     if serve is not None:
-        return serve(Handler, TOKEN, PORT)
+        return serve(Handler, TOKEN, PORT, start_session)
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
+    start_session()
     log(f"agent listening on port {PORT}")
     server.serve_forever()
 

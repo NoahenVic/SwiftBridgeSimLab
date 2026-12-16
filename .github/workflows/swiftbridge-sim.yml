@@ -22,7 +22,7 @@ on:
       runner:
         description: Runner label
         required: false
-        default: xcode-27
+        default: macos-26
       minutes:
         description: Longest the session may stay open
         required: false
@@ -197,7 +197,8 @@ jobs:
                 TUNNEL=$!
                 URL=""
                 for attempt in $(seq 1 30); do
-                  URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUNNER_TEMP/tunnel.log" | head -n 1 || true)
+                  # Error messages can contain the API URL before any tunnel exists.
+                  URL=$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^https:\/\/[a-z0-9][a-z0-9-]*\.trycloudflare\.com$/ && $i != "https://api.trycloudflare.com") { print $i; exit } }' "$RUNNER_TEMP/tunnel.log" || true)
                   if [ -n "$URL" ] || ! kill -0 "$TUNNEL" 2> /dev/null; then
                     break
                   fi
@@ -412,12 +413,7 @@ jobs:
             fi
             sleep 1
           done
-          URL=$(cat "$RUNNER_TEMP/tunnel.url" 2> /dev/null || true)
-          if [ -z "$URL" ] && [ "$ALLOW_PINGGY" != true ]; then
-            grep "did not open" "$RUNNER_TEMP/tools.log" || true
-            echo "error: Cloudflare did not open a tunnel"
-            exit 1
-          fi
+          # A missing or expired address still gets a fresh, verified attempt.
 
           # The agent learns when the session ends from this file, which is
           # written when the session opens, further down.
@@ -428,7 +424,7 @@ jobs:
           test -r .github/swiftbridge/sim_agent.py
           nohup python3 -B .github/swiftbridge/sim_tunnel.py > "$RUNNER_TEMP/agent.log" 2>&1 &
           AGENT_PID=$!
-          for attempt in $(seq 1 90); do
+          for attempt in $(seq 1 120); do
             if grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null || ! kill -0 "$AGENT_PID" 2>/dev/null; then
               break
             fi
@@ -436,7 +432,11 @@ jobs:
           done
           if ! grep -q "agent listening" "$RUNNER_TEMP/agent.log" 2> /dev/null; then
             echo "--- agent"; cat "$RUNNER_TEMP/agent.log" || true
-            echo "error: could not start the agent on a verified tunnel"
+            if [ "$ALLOW_PINGGY" = true ]; then
+              echo "error: could not verify the simulator tunnel. See the connection checks in the agent log."
+            else
+              echo "error: could not verify Cloudflare. Use sb sim --allow-pinggy to permit the TLS backup."
+            fi
             exit 1
           fi
           # Give the video a moment to start, so the first thing shown moves.

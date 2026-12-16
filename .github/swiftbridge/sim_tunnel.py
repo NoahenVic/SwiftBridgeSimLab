@@ -13,13 +13,14 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 
 # https://pinggy.io/ publishes the SHA256 fingerprint in its host key FAQ.
@@ -40,6 +41,7 @@ HOST = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:run\.pinggy-free|a\.pinggy|a\.
 
 def endpoint(banner):
     # The SSH banner also mentions marketing URLs. Only take the TLS route.
+    banner = re.sub(r"\x1b\[[0-9;]*m", "", banner)
     match = re.search(r"(?:^|\s)tls://(" + HOST + r")(?::443)?/?(?:\s|$)", banner)
     return match[1] if match else None
 
@@ -117,23 +119,44 @@ class Probe(BaseHTTPRequestHandler):
 
 def verify(host, challenge, context=None):
     """Match a fresh random response. Never send the bearer token to a probe."""
-    for attempt in range(3):
-        if attempt:
-            time.sleep(1)
+    # A connector can print its URL before the hostname or the edge is ready.
+    until = time.monotonic() + 13
+    for delay in (0, 1, 2, 4):
+        if delay:
+            if time.monotonic() + delay >= until:
+                break
+            time.sleep(delay)
         client = http.client.HTTPSConnection(host, timeout=3, context=context)
         try:
             client.connect()
             ip = client.sock.getpeername()[0]
             if not ipaddress.ip_address(ip).is_global:
-                return None
+                reason = "non-public destination"
+                break
             client.request("GET", "/probe/" + secrets.token_hex(8))
             reply = client.getresponse()
-            if reply.status == 200 and hmac.compare_digest(reply.read(64), challenge):
-                return ip
+            if reply.status == 200:
+                if hmac.compare_digest(reply.read(64), challenge):
+                    return ip
+                reason = "wrong session response"
+                break
+            reason = f"HTTP {reply.status}"
+            if reply.status < 500:
+                break
+        except socket.gaierror:
+            reason = "DNS lookup failed"
+        except ssl.SSLCertVerificationError:
+            reason = "TLS certificate rejected"
+            break
+        except ssl.SSLError:
+            reason = "TLS negotiation failed"
+        except TimeoutError:
+            reason = "request timed out"
         except (OSError, http.client.HTTPException):
-            pass
+            reason = "connection failed"
         finally:
             client.close()
+    print(f"Tunnel check failed ({reason}).", flush=True)
     return None
 
 
@@ -141,6 +164,10 @@ def signed_route(host, ip, cert, token):
     message = f"SwiftBridge route v1\n{host}\n{ip}\n{cert}".encode("ascii")
     mac = hmac.new(token.encode(), message, hashlib.sha256).digest()
     return dict(url="https://" + host, ip=ip, cert=cert, proof=base64.b64encode(mac).decode("ascii"))
+
+
+class NoAddress(RuntimeError):
+    """The provider did not return a usable address."""
 
 
 @contextmanager
@@ -161,7 +188,7 @@ def connector(args, folder, pattern):
                     break
                 time.sleep(.15)
             if not host:
-                raise RuntimeError("no tunnel address")
+                raise NoAddress()
             yield host
         finally:
             if child.poll() is None:
@@ -173,7 +200,7 @@ def connector(args, folder, pattern):
                     child.wait()
 
 
-def activate(server, handler, root, token, host, pem=None):
+def activate(server, handler, root, token, host, pem=None, start_session=None):
     """Probe the exact listener that will handle video and input."""
     server.challenge = secrets.token_bytes(32)
     thread = threading.Thread(target=server.serve_forever, args=(.1,), daemon=True)
@@ -186,6 +213,8 @@ def activate(server, handler, root, token, host, pem=None):
         cert = ""
         if pem:
             cert = base64.b64encode(ssl.PEM_cert_to_DER_cert(pem.read_text())).decode("ascii")
+        if start_session:
+            start_session()
         server.RequestHandlerClass = handler
         (root / "route.json").write_text(json.dumps(signed_route(host, ip, cert, token)))
         print("Verified Pinggy TLS." if pem else "Verified Cloudflare HTTPS.", flush=True)
@@ -198,45 +227,63 @@ def activate(server, handler, root, token, host, pem=None):
 
 
 def quick_host(text):
-    found = re.search(r"https://([a-z0-9-]{1,63}\.trycloudflare\.com)(?:\s|$)", text)
+    found = re.search(r"(?:^|\s)https://(?!api\.)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com)(?:\s|$)", text)
     return found[1] if found else None
 
 
-def serve(handler, token, port, root, allow_pinggy):
+def fresh_route(stack, root, provider):
+    # A failed connector may still forward traffic to the original port.
+    # Give each new attempt its own listener, files and challenge.
+    folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="sb-tls-", dir=root)))
+    if provider == "Cloudflare":
+        server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Probe))
+        args = ["cloudflared", "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{server.server_port}"]
+        return server, stack.enter_context(connector(args, folder, quick_host)), None
+
+    identity(folder)
+    server = stack.enter_context(SecureServer(("127.0.0.1", 0), Probe, bind_and_activate=False))
+    server.server_bind()
+    host = stack.enter_context(connector(ssh_command(folder, server.server_port), folder, endpoint))
+    certificate(folder, host)
+    server.context = tls_context(folder)
+    server.server_activate()
+    return server, host, folder / "agent.pem"
+
+
+def serve(handler, token, port, root, allow_pinggy, start_session=None):
     url = root / "tunnel.url"
     host = quick_host(url.read_text().strip()) if url.is_file() else None
     if host:
+        print("Checking the initial Cloudflare tunnel.", flush=True)
         with ThreadingHTTPServer(("127.0.0.1", port), Probe) as server:
-            if activate(server, handler, root, token, host):
+            if activate(server, handler, root, token, host, start_session=start_session):
                 return
-        print("Quick Tunnel failed the HTTPS round trip.", flush=True)
-    with tempfile.TemporaryDirectory(prefix="sb-tls-", dir=root) as work:
-        folder = Path(work)
-        if not allow_pinggy:
-            # The first tunnel can go stale during a long simulator boot.
-            args = ["cloudflared", "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
-            with ThreadingHTTPServer(("127.0.0.1", port), Probe) as server:
-                with connector(args, folder, quick_host) as fresh:
-                    if activate(server, handler, root, token, fresh):
-                        return
-            raise RuntimeError("no usable Quick Tunnel")
-        identity(folder)
-        with SecureServer(("127.0.0.1", 0), Probe, bind_and_activate=False) as server:
-            server.server_bind()
-            with connector(ssh_command(folder, server.server_port), folder, endpoint) as backup:
-                certificate(folder, backup)
-                server.context = tls_context(folder)
-                server.server_activate()
-                if not activate(server, handler, root, token, backup, folder / "agent.pem"):
-                    raise RuntimeError("TLS verification failed")
+
+    # Opting into the backup must not disable Cloudflare recovery. Only
+    # retry setup, never a session that already accepted a verified route.
+    providers = ("Pinggy", "Cloudflare", "Pinggy") if allow_pinggy else ("Cloudflare",)
+    for provider in providers:
+        print(f"Opening a fresh {provider} tunnel.", flush=True)
+        with ExitStack() as stack:
+            try:
+                server, host, pem = fresh_route(stack, root, provider)
+            except NoAddress:
+                print(f"{provider} returned no usable address.", flush=True)
+                continue
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"{provider} setup failed ({type(error).__name__}).", flush=True)
+                continue
+            if activate(server, handler, root, token, host, pem, start_session):
+                return
+    raise RuntimeError("no verified simulator tunnel")
 
 
 if __name__ == "__main__":
     import sim_agent
     try:
-        sim_agent.main(lambda handler, token, port: serve(
+        sim_agent.main(lambda handler, token, port, start: serve(
             handler, token, port, Path(os.environ["RUNNER_TEMP"]),
-            os.environ.get("ALLOW_PINGGY") == "true"))
+            os.environ.get("ALLOW_PINGGY") == "true", start))
     except Exception as error:
         # Keep the temporary name, credentials and connector output out of Actions.
         print(f"Session setup failed ({type(error).__name__}).", flush=True)
