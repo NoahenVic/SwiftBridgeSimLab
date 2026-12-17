@@ -227,7 +227,14 @@ def window(helper, udid):
     kind, launch = host(developer, udid)
     env = dict(os.environ, SCREEN_HOST=kind)
     # Device Hub only opens the device's compact window after boot completes.
-    command(launch, 15)
+    try:
+        command(launch, 15)
+    except CommandTimeout:
+        # Launch Services may already have accepted the request. Check for
+        # the window without opening a second copy or sending any keys yet.
+        if kind != "simulator":
+            raise
+        print("Simulator.app is slow to open. Waiting for its window.", flush=True)
     deadline = time.monotonic() + (45 if kind == "hub" else 90)
 
     def read_bounds():
