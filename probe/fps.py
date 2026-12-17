@@ -1,6 +1,5 @@
 """Measure SimLab locally on the runner. Only numbers leave the machine."""
 import io
-from contextlib import contextmanager
 import json
 import math
 import os
@@ -60,12 +59,8 @@ def command(kind, win):
         return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer",
                 *src[:-1], crop + "," + ROI, "-an", "-fps_mode", "passthrough",
                 "-threads:v", "1", "-f", "rawvideo", "pipe:1"]
-    if kind == "window":
-        src = ["-probesize", "32", "-analyzeduration", "0", "-f", "rawvideo",
-               "-framerate", "60", "-pixel_format", "nv12",
-               "-video_size", f"{win.width}x{win.height}", "-i", "pipe:0"]
     cmd = agent.encoder_command(src, 120)
-    if kind in ("single", "window"):
+    if kind in ("single", "fixed"):
         cmd[1:1] = ["-filter_threads", "1"]
         at = cmd.index("-preset")
         cmd[at:at] = ["-threads:v", "1"]
@@ -91,62 +86,6 @@ def trace_helper(path):
     for before, after in edits:
         assert code.count(before) == 1
         code = code.replace(before, after)
-    # Compile a capture-only variant of the public screen helper. The
-    # input server and the window measurements are unchanged.
-    start = code.index("    func configure(_ rect:")
-    end = code.index("    func record(_ id:", start)
-    code = code[:start] + r"""    // The test window has a fixed size. Only the helper's stream command
-    // writes to this pipe. The same FFmpeg encoder handles both sources.
-    private var bytes = Data()
-
-    func configure(_ rect: CGRect, _ config: SCStreamConfiguration) {
-        if width != 0 { fail("unexpected resize in fixed-window test") }
-        frame = rect
-        width = config.width
-        height = config.height
-        guard ProcessInfo.processInfo.environment["PROBE_SIZE"] == "\(width)x\(height)"
-        else { fail("unexpected window size") }
-        bytes = Data(count: width * height * 3 / 2)
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        fail("window capture stopped: \(error.localizedDescription)")
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
-                of type: SCStreamOutputType) {
-        guard type == .screen, sample.isValid, let image = sample.imageBuffer,
-              let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
-                  as? [[SCStreamFrameInfo: Any]])?.first,
-              info[.status] as? Int == SCFrameStatus.complete.rawValue
-        else { return }
-        guard CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height,
-              CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-              CVPixelBufferGetPlaneCount(image) == 2,
-              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess
-        else { fail("unexpected capture format") }
-        let w = width, h = height
-        bytes.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
-            var dst = out.baseAddress!
-            for plane in 0...1 {
-                let rows = plane == 0 ? h : h / 2
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane)
-                guard let src = CVPixelBufferGetBaseAddressOfPlane(image, plane),
-                      stride >= w, CVPixelBufferGetHeightOfPlane(image, plane) >= rows
-                else { fail("invalid plane") }
-                for row in 0..<rows {
-                    memcpy(dst, src.advanced(by: row * stride), w)
-                    dst = dst.advanced(by: w)
-                }
-            }
-        }
-        CVPixelBufferUnlockBaseAddress(image, .readOnly)
-        FileHandle.standardOutput.write(bytes)
-    }
-
-""" + code[end:]
-    assert code.count("writeFrame(Data())") == 1
-    code = code.replace("writeFrame(Data())", 'fail("window moved during experiment")')
     Path(path).write_text(code)
 
 
@@ -273,23 +212,6 @@ def summary(start, order, before, after, frames, touches, raw, beats):
     return blocks
 
 
-@contextmanager
-def input_stream(kind, win):
-    if kind != "window":
-        yield sp.DEVNULL
-        return
-    args = [agent.HELPER, "stream", str(win.id), "60", "4096"]
-    env = dict(os.environ, PROBE_SIZE=f"{win.width}x{win.height}")
-    with sp.Popen(args, stdin=sp.DEVNULL, stdout=sp.PIPE, bufsize=0, env=env) as source:
-        try:
-            yield source.stdout
-        finally:
-            source.stdout.close()
-            if source.poll() is None:
-                source.kill()
-            source.wait(timeout=5)
-
-
 def measure(win, kind, order):
     rect = win.look()
     raw = kind == "raw"
@@ -307,13 +229,24 @@ def measure(win, kind, order):
     beats = []
     threading.Thread(target=heartbeat, args=(stop, beats), daemon=True).start()
     began, child = clock(), usage()
-    with input_stream(kind, win) as source, sp.Popen(
-            args, stdin=source, stdout=sp.PIPE, stderr=sp.PIPE,
-            bufsize=-1 if raw else 0) as encoder:
+    with sp.Popen(args, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+                  bufsize=-1 if raw else 0) as encoder:
         stats = threading.Thread(target=read_stats, args=(
             encoder.stderr if raw else io.BufferedReader(encoder.stderr), before, after), daemon=True)
         stats.start()
-        threading.Thread(target=win.watch_window, args=(encoder, rect, moved), daemon=True).start()
+        checks = []
+        if kind != "fixed":
+            observer = agent.Window()
+
+            def find():
+                now = clock()
+                try:
+                    return win.find()
+                finally:
+                    checks.append((now, clock()))
+
+            observer.find = find
+            threading.Thread(target=observer.watch_window, args=(encoder, rect, moved), daemon=True).start()
         limit = threading.Timer(35, encoder.kill)
         limit.start()
 
@@ -358,11 +291,14 @@ def measure(win, kind, order):
         raise RuntimeError("capture interrupted")
     if min(len(before), len(after)) < len(frames)*.95:
         raise RuntimeError("missing encoder diagnostics")
+    cost = round(100*(usage()-child)/(end-began), 1)
+    if win.find() != rect:
+        raise RuntimeError("window changed during test")
+    measured = [[round(1000*(a-start), 1), round(1000*(b-a), 1)]
+                for a, b in checks if a < end and b <= end]
     paired = min(len(after), len(frames))
     mismatches = sum(after[i][3] != len(frames[i][1]) for i in range(paired))
-    cost = round(100*(usage()-child)/(end-began), 1)
-    # For raw NV12, the input PTS are synthetic. Use wall time for frame spacing.
-    return dict(test=kind, wall=round(end-began, 2), size=rect[3:], child_pct=cost,
+    return dict(test=kind, checks_ms=measured, wall=round(end-began, 2), size=rect[3:], child_pct=cost,
                 load1=round(os.getloadavg()[0], 1),
                 counts=[len(before),len(after),len(frames)], size_mismatches=mismatches,
                 blocks=summary(start, order, before, after, frames, touches, raw, beats))
@@ -375,10 +311,32 @@ def memory():
         page = int(re.search(r"page size of (\d+) bytes", lines).group(1))
         values = {k: int(v) for k,v in re.findall(r"^([^:\n]+):\s+(\d+)", lines, re.M)}
         keys = ["Pages free", "Pages occupied by compressor", "Pageins",
-                "Pageouts", "Swapins", "Swapouts"]
+                "Pageouts", "Swapins", "Swapouts", "Compressions", "Decompressions"]
         return {key: round(values[key] * page / 1048576, 1)
                 for key in keys if key in values}
     except (OSError, sp.SubprocessError, ValueError, AttributeError):
+        return {}
+
+
+def workload():
+    # A single aggregate sample between recordings. No arguments or paths
+    # leave the process. Record only the listed names and a combined total.
+    wanted = {"WindowServer", "diagnosticd", "Simulator", "SimLab", "SpringBoard",
+              "SimMetalHost", "backboardd", "kernel_task", "launchd_sim", "apsd",
+              "CoreSimulatorService", "simdiskimaged", "mds", "mdworker_shared"}
+    try:
+        table = sp.check_output(["/bin/ps", "-A", "-o", "pcpu=,comm="],
+                                timeout=6, text=True, errors="replace")
+        result = {}
+        for row in table.splitlines():
+            fields = row.split(None, 1)
+            if len(fields) != 2:
+                continue
+            name = Path(fields[1]).name
+            name = name if name in wanted else "other"
+            result[name] = round(result.get(name, 0) + float(fields[0]), 1)
+        return result
+    except (OSError, sp.SubprocessError, ValueError):
         return {}
 
 
@@ -392,15 +350,16 @@ def main():
     try:
         # Each route gets both orderings twice, with the same block pattern
         # on adjacent runs. Invert which route goes first in the second pair.
-        for i, kind in enumerate(("single", "window", "window", "single",
-                                  "window", "single", "single", "window")):
-            if time.time() - int(os.environ["START"]) > 750:
+        for i, kind in enumerate(("single", "fixed", "fixed", "single",
+                                  "fixed", "single", "single", "fixed")):
+            if time.time() - int(os.environ["START"]) > 780:
                 break
             order = [0,1,0] if i in (0,1,4,5) else [1,0,1]
             print("BEGIN", i, kind, flush=True)
+            snapshot = workload()
             initial = memory()
             result = measure(win, kind, order)
-            result.update(memory_mib=[initial, memory()])
+            result.update(cpu_at_start=snapshot, memory_mib=[initial, memory()])
             print("TOUCH_RESULT", json.dumps(result, separators=(",",":")), flush=True)
             signed = [b for b in result["blocks"] if b["press"]]
             if all(b["sent"] >= 4 and b["flips"] >= 3 for b in signed):
@@ -409,7 +368,7 @@ def main():
         if win.input:
             win.input.kill()
             win.input.wait(timeout=5)
-    if not {"window","single"}.issubset(seen):
+    if not {"fixed","single"}.issubset(seen):
         raise SystemExit("Insufficient confirmed input in the two capture paths")
 
 
